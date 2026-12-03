@@ -1,0 +1,8 @@
+# Everything next to this file is a checkout that setup.sh makes, or local output.
+/*
+!/.gitignore
+!/LICENSE
+!/README.md
+!/setup.sh
+!/tools/
+__pycache__/

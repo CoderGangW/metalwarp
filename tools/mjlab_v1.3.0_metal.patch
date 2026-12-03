@@ -1,0 +1,321 @@
+diff --git a/src/mjlab/scripts/train.py b/src/mjlab/scripts/train.py
+index 043d159..a9629e5 100644
+--- a/src/mjlab/scripts/train.py
++++ b/src/mjlab/scripts/train.py
+@@ -162,7 +162,9 @@ def run_train(task_id: str, cfg: TrainConfig, log_dir: Path) -> None:
+     dump_yaml(log_dir / "params" / "env.yaml", env_cfg)
+     dump_yaml(log_dir / "params" / "agent.yaml", agent_cfg)
+ 
+-  runner = runner_cls(env, agent_cfg, str(log_dir), device, **runner_kwargs)
++  # The policy and its training may use another device than the environment, such as "mps".
++  rl_device = os.environ.get("MJLAB_RL_DEVICE", device)
++  runner = runner_cls(env, agent_cfg, str(log_dir), rl_device, **runner_kwargs)
+ 
+   add_wandb_tags(cfg.agent.wandb_tags)
+   runner.add_git_repo_to_log(__file__)
+diff --git a/src/mjlab/sensor/raycast_sensor.py b/src/mjlab/sensor/raycast_sensor.py
+index a77da10..135fac9 100644
+--- a/src/mjlab/sensor/raycast_sensor.py
++++ b/src/mjlab/sensor/raycast_sensor.py
+@@ -755,8 +755,8 @@ class RayCastSensor(Sensor[RayCastData]):
+     assert self._ray_geomid is not None
+     assert self._ray_normal is not None
+     rays(
+-      m=self._model.struct,  # type: ignore[attr-defined]
+-      d=self._data.struct,  # type: ignore[attr-defined]
++      m=self._model.host_struct,  # type: ignore[attr-defined]
++      d=self._data.host_struct,  # type: ignore[attr-defined]
+       pnt=self._ray_pnt,  # pyright: ignore[reportArgumentType]
+       vec=self._ray_vec,  # pyright: ignore[reportArgumentType]
+       geomgroup=self._geomgroup,  # pyright: ignore[reportArgumentType]
+diff --git a/src/mjlab/sim/sim.py b/src/mjlab/sim/sim.py
+index e5b29f4..53bba2f 100644
+--- a/src/mjlab/sim/sim.py
++++ b/src/mjlab/sim/sim.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import gc
++import warnings
+ from contextlib import contextmanager
+ from dataclasses import dataclass, field
+ from typing import TYPE_CHECKING, Literal, cast
+@@ -12,7 +13,7 @@ import warp as wp
+ 
+ from mjlab.managers.event_manager import RecomputeLevel
+ from mjlab.sim.randomization import expand_model_fields
+-from mjlab.sim.sim_data import TorchArray, WarpBridge
++from mjlab.sim.sim_data import TorchArray, WarpBridge, is_metal
+ from mjlab.utils.nan_guard import NanGuard, NanGuardCfg
+ 
+ if TYPE_CHECKING:
+@@ -151,6 +152,12 @@ class SimulationCfg:
+   Constraint arrays are batched by world: no world may have more than njmax
+   constraints. If None, a heuristic value is used."""
+   ls_parallel: bool = True  # Boosts perf quite noticeably.
++  warp_device: str | None = None
++  """Warp device that runs the simulation, such as ``"metal"`` for an Apple GPU.
++
++  If None, the simulation runs on the device of the torch tensors. A Metal device
++  shares its memory with the CPU, so the tensors of a simulation on it are CPU
++  tensors: pass ``device="cpu"`` to the environment."""
+   contact_sensor_maxmatch: int = 64
+   mujoco: MujocoCfg = field(default_factory=MujocoCfg)
+   nan_guard: NanGuardCfg = field(default_factory=NanGuardCfg)
+@@ -183,7 +190,7 @@ class Simulation:
+   ):
+     self.cfg = cfg
+     self.device = device
+-    self.wp_device = wp.get_device(self.device)
++    self.wp_device = wp.get_device(cfg.warp_device or self.device)
+     self.num_envs = num_envs
+     self._default_model_fields: dict[str, torch.Tensor] = {}
+     self._expanded_fields: set[str] = set()
+@@ -199,6 +206,11 @@ class Simulation:
+       self._wp_model = mjwarp.put_model(self._mj_model)
+       self._wp_model.opt.ls_parallel = cfg.ls_parallel
+       self._wp_model.opt.contact_sensor_maxmatch = cfg.contact_sensor_maxmatch
++      if is_metal(self.wp_device):
++        # The solver's early exit reads a flag on the host in every iteration, which
++        # a graph on a Metal device cannot record. A fixed number of iterations,
++        # which skip the converged worlds, needs no such read.
++        self._wp_model.opt.graph_conditional = False
+ 
+       self._wp_data = mjwarp.put_data(
+         self._mj_model,
+@@ -249,7 +261,9 @@ class Simulation:
+         with wp.ScopedCapture() as capture:
+           mjwarp.reset_data(self.wp_model, self.wp_data, reset=self._reset_mask_wp)
+         self.reset_graph = capture.graph
+-        if self._sensor_context is not None:
++        # The sensing kernels of a simulation on a Metal device run on the CPU, where
++        # sense() calls them directly.
++        if self._sensor_context is not None and not is_metal(self.wp_device):
+           with wp.ScopedCapture() as capture:
+             self._sense_kernel()
+           self.sense_graph = capture.graph
+@@ -342,6 +356,7 @@ class Simulation:
+     fn = getattr(mjwarp, level.name)
+     with wp.ScopedDevice(self.wp_device):
+       fn(self._wp_model, self._wp_data)
++      self._settle()
+ 
+   def forward(self) -> None:
+     with wp.ScopedDevice(self.wp_device):
+@@ -349,6 +364,7 @@ class Simulation:
+         wp.capture_launch(self.forward_graph)
+       else:
+         mjwarp.forward(self.wp_model, self.wp_data)
++      self._settle()
+ 
+   def step(self) -> None:
+     with wp.ScopedDevice(self.wp_device):
+@@ -357,6 +373,9 @@ class Simulation:
+           wp.capture_launch(self.step_graph)
+         else:
+           mjwarp.step(self.wp_model, self.wp_data)
++        self._settle()
++    if is_metal(self.wp_device):
++      self._warn_overflow()
+ 
+   def reset(self, env_ids: torch.Tensor | None = None) -> None:
+     with wp.ScopedDevice(self.wp_device):
+@@ -370,6 +389,7 @@ class Simulation:
+         wp.capture_launch(self.reset_graph)
+       else:
+         mjwarp.reset_data(self.wp_model, self.wp_data, reset=self._reset_mask_wp)
++      self._settle()
+ 
+   def set_sensor_context(self, ctx: SensorContext) -> None:
+     """Wire a SensorContext for camera/raycast sensing.
+@@ -393,7 +413,9 @@ class Simulation:
+     ctx = self._sensor_context
+     ctx.prepare()
+ 
+-    with wp.ScopedDevice(self.wp_device):
++    # The sensing kernels run on the device of the sensors, which is the CPU when the
++    # simulation runs on a Metal device.
++    with wp.ScopedDevice(ctx.wp_device):
+       if self.use_cuda_graph and self.sense_graph is not None:
+         wp.capture_launch(self.sense_graph)
+       else:
+@@ -403,16 +425,49 @@ class Simulation:
+ 
+   # Private methods.
+ 
++  def _settle(self) -> None:
++    """Wait for queued kernels, so that torch sees their results in the shared arrays.
++
++    Launches on a Metal device return before the GPU has run them, and torch, which
++    reads and writes the same memory from the CPU, cannot know that.
++    """
++    if is_metal(self.wp_device):
++      wp.synchronize_device(self.wp_device)
++
++  def _warn_overflow(self) -> None:
++    """Report constraints and contacts beyond the limits of the simulation.
++
++    MuJoCo Warp prints these messages from a kernel, and a kernel on a Metal device
++    cannot print: a simulation that drops constraints would look like any other.
++    """
++    nefc = int(self.data.nefc.max())
++    if nefc > self._wp_data.njmax:
++      warnings.warn(f"nefc overflow - please increase njmax to {nefc}", stacklevel=2)
++    naconmax = self._wp_data.naconmax
++    for phase, count in (
++      ("broadphase", int(self.data.ncollision[0])),
++      ("narrowphase", int(self.data.nacon[0])),
++    ):
++      if count > naconmax:
++        nconmax = -(-count // self.num_envs)
++        warnings.warn(
++          f"{phase} overflow - please increase nconmax to {nconmax} or naconmax to "
++          f"{count}",
++          stacklevel=2,
++        )
++
+   def _sense_kernel(self) -> None:
+     """GPU kernel sequence for sensing (captured in sense_graph)."""
+     assert self._sensor_context is not None
+     ctx = self._sensor_context
+     rc = ctx.render_context
+ 
+-    mjwarp.refit_bvh(self.wp_model, self.wp_data, rc)
++    model = self._model_bridge.host_struct
++    data = self._data_bridge.host_struct
++    mjwarp.refit_bvh(model, data, rc)
+ 
+     if ctx.has_cameras:
+-      mjwarp.render(self.wp_model, self.wp_data, rc)
++      mjwarp.render(model, data, rc)
+       ctx.unpack_rgb()
+ 
+     for sensor in ctx.raycast_sensors:
+@@ -420,6 +475,8 @@ class Simulation:
+ 
+   def _should_use_cuda_graph(self) -> bool:
+     """Determine if CUDA graphs can be used based on device and driver version."""
++    if is_metal(self.wp_device):
++      return True  # Warp records the kernels of a step and replays them.
+     if not self.wp_device.is_cuda:
+       return False
+ 
+diff --git a/src/mjlab/sim/sim_data.py b/src/mjlab/sim/sim_data.py
+index 0f000fe..67a0e1e 100644
+--- a/src/mjlab/sim/sim_data.py
++++ b/src/mjlab/sim/sim_data.py
+@@ -4,6 +4,8 @@ Provides automatic wrapping of Warp arrays as PyTorch-compatible objects while
+ preserving shared memory and CUDA graph compatibility.
+ """
+ 
++import copy
++import dataclasses
+ from typing import Any, Dict, Generic, Optional, Tuple, TypeVar
+ 
+ import torch
+@@ -12,6 +14,49 @@ import warp as wp
+ T = TypeVar("T")
+ 
+ 
++def is_metal(device: Any) -> bool:
++  """Whether a Warp device is an Apple GPU, which shares its memory with the CPU."""
++  return getattr(device, "is_metal", False)
++
++
++def host_view(obj: Any) -> Any:
++  """Return ``obj`` with its arrays on a Metal device as CPU arrays over the same memory.
++
++  Warp kernels on the CPU can then read and write the simulation arrays in place,
++  which runs features that Warp only has on the CPU, such as BVH queries, on a
++  simulation that runs on the Apple GPU. Dataclasses, tuples and lists are copied
++  with their arrays replaced; replacing an array of ``obj`` later does not reach
++  the view.
++  """
++  if isinstance(obj, wp.array):
++    if not is_metal(obj.device):
++      return obj
++    if not obj.ptr:
++      return wp.empty(shape=obj.shape, dtype=obj.dtype, device="cpu")
++    host = wp.array(
++      ptr=obj.ptr,
++      dtype=obj.dtype,
++      shape=obj.shape,
++      strides=obj.strides,
++      capacity=obj.capacity,
++      device="cpu",
++      copy=False,
++    )
++    # The view does not own the memory, so it keeps the owner alive.
++    host._metal_array = obj
++    if hasattr(obj, "_is_batched"):
++      host._is_batched = obj._is_batched
++    return host
++  if type(obj) in (tuple, list):
++    return type(obj)(host_view(x) for x in obj)
++  if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
++    view = copy.copy(obj)
++    for name, value in vars(obj).items():
++      object.__setattr__(view, name, host_view(value))
++    return view
++  return obj
++
++
+ class TorchArray:
+   """Warp array that behaves like a torch.Tensor with shared memory."""
+ 
+@@ -36,7 +81,7 @@ class TorchArray:
+       new_shape = (nworld,) + self._tensor.shape[1:]
+       self._tensor = self._tensor.expand(new_shape)
+ 
+-    self._is_cuda = not self._wp_array.device.is_cpu  # type: ignore
++    self._is_cuda = self._wp_array.device.is_cuda  # type: ignore
+     self._torch_stream = self._setup_stream()
+ 
+   def _setup_stream(self) -> Optional[torch.cuda.Stream]:
+@@ -237,6 +282,16 @@ class WarpBridge(Generic[T]):
+     """Access the underlying wrapped struct."""
+     return self._struct
+ 
++  @property
++  def host_struct(self) -> T:
++    """The wrapped struct for Warp kernels that run on the CPU, see ``host_view()``.
++
++    This is the struct itself unless the simulation runs on a Metal device.
++    """
++    if "host_struct" not in self._wrapped_cache:
++      self._wrapped_cache["host_struct"] = host_view(self._struct)
++    return self._wrapped_cache["host_struct"]
++
+   def clear_cache(self) -> None:
+     """Clear the wrapped cache to force re-wrapping of arrays.
+ 
+diff --git a/src/mjlab/terrains/terrain_entity.py b/src/mjlab/terrains/terrain_entity.py
+index 0c1ce22..9c8ccac 100644
+--- a/src/mjlab/terrains/terrain_entity.py
++++ b/src/mjlab/terrains/terrain_entity.py
+@@ -95,6 +95,9 @@ class TerrainEntityCfg(EntityCfg):
+     default_factory=lambda: (_DEFAULT_SUN_LIGHT,)
+   )
+   """Lights for the scene. Defaults to a directional sun light."""
++  debug_vis: bool = False
++  """Add visualization sites for environment origins, terrain origins, and
++  flat patches. Defaults to False."""
+ 
+   def build(self) -> TerrainEntity:
+     raise TypeError(
+@@ -158,9 +161,12 @@ class TerrainEntity(Entity):
+     else:
+       raise ValueError(f"Unknown terrain type: {self.cfg.terrain_type}")
+ 
+-    self._add_env_origin_sites()
+-    self._add_terrain_origin_sites()
+-    self._add_flat_patch_sites()
++    # Every world holds every site, and each simulation call computes the pose
++    # of all of them: one site per environment costs num_envs squared poses.
++    if self.cfg.debug_vis:
++      self._add_env_origin_sites()
++      self._add_terrain_origin_sites()
++      self._add_flat_patch_sites()
+ 
+   def _add_initial_state_keyframe(self) -> None:
+     pass  # No joints, no keyframe.

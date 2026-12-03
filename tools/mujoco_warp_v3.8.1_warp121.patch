@@ -1,0 +1,304 @@
+diff --git a/mujoco_warp/_src/io.py b/mujoco_warp/_src/io.py
+index 67abfa17..4ccdbd95 100644
+--- a/mujoco_warp/_src/io.py
++++ b/mujoco_warp/_src/io.py
+@@ -1868,14 +1868,17 @@ def _set_unit_vector(
+ 
+ 
+ @wp.kernel
+-def _extract_dof_A_diag(
++def _store_minv_row(
+   dofid: int,
+   result_vec_in: wp.array2d[float],
++  Minv_out: wp.array3d[float],
+   dof_A_diag_out: wp.array2d[float],
+ ):
+   worldid = wp.tid()
+-  dof_A_diag_id = worldid % dof_A_diag_out.shape[0]
+-  dof_A_diag_out[dof_A_diag_id, dofid] = result_vec_in[worldid, dofid]
++  nv = result_vec_in.shape[1]
++  for i in range(nv):
++    Minv_out[worldid, dofid, i] = result_vec_in[worldid, i]
++  dof_A_diag_out[worldid, dofid] = result_vec_in[worldid, dofid]
+ 
+ 
+ @wp.kernel
+@@ -1923,10 +1926,7 @@ def _finalize_dof_invweight0(
+ 
+ 
+ @wp.kernel
+-def _compute_body_jac_row(
+-  nv: int,
+-  bodyid_target: int,
+-  row_idx: int,
++def _compute_body_A_diag(
+   body_parentid: wp.array[int],
+   body_rootid: wp.array[int],
+   body_dofadr: wp.array[int],
+@@ -1935,68 +1935,49 @@ def _compute_body_jac_row(
+   subtree_com_in: wp.array2d[wp.vec3],
+   xipos_in: wp.array2d[wp.vec3],
+   cdof_in: wp.array2d[wp.spatial_vector],
+-  body_jac_row_out: wp.array2d[float],
++  Minv_in: wp.array3d[float],
++  body_A_diag_out: wp.array3d[float],
+ ):
+-  worldid = wp.tid()
+-
+-  for i in range(nv):
+-    body_jac_row_out[worldid, i] = 0.0
++  worldid, bodyid_target = wp.tid()
+ 
+   bodyid = bodyid_target
+   while bodyid > 0 and body_dofnum[bodyid] == 0:
+     bodyid = body_parentid[bodyid]
+ 
+-  if bodyid == 0:
+-    return
+-
+-  # Compute offset from point (xipos) to subtree_com of root body
+-  point = xipos_in[worldid, bodyid_target]
+-  offset = point - subtree_com_in[worldid, body_rootid[bodyid_target]]
+-
+-  # Get last dof that affects this body
+-  dofid = body_dofadr[bodyid] + body_dofnum[bodyid] - 1
+-
+-  # Backward pass over dof ancestor chain
+-  while dofid >= 0:
+-    cdof = cdof_in[worldid, dofid]
+-    cdof_ang = wp.spatial_top(cdof)
+-    cdof_lin = wp.spatial_bottom(cdof)
+-
+-    if row_idx < 3:
+-      tmp = wp.cross(cdof_ang, offset)
+-      if row_idx == 0:
+-        body_jac_row_out[worldid, dofid] = cdof_lin[0] + tmp[0]
+-      elif row_idx == 1:
+-        body_jac_row_out[worldid, dofid] = cdof_lin[1] + tmp[1]
+-      else:
+-        body_jac_row_out[worldid, dofid] = cdof_lin[2] + tmp[2]
+-    else:
+-      if row_idx == 3:
+-        body_jac_row_out[worldid, dofid] = cdof_ang[0]
+-      elif row_idx == 4:
+-        body_jac_row_out[worldid, dofid] = cdof_ang[1]
+-      else:
+-        body_jac_row_out[worldid, dofid] = cdof_ang[2]
++  # diagonal of A = J * inv(M) * J', where J is the body Jacobian on the dof ancestor chain;
++  # inv(M) is symmetric, so each off-diagonal pair is visited once and counted twice
++  A_trans = wp.vec3(0.0)
++  A_rot = wp.vec3(0.0)
++  if bodyid > 0:
++    # Compute offset from point (xipos) to subtree_com of root body
++    offset = xipos_in[worldid, bodyid_target] - subtree_com_in[worldid, body_rootid[bodyid_target]]
++
++    # Get last dof that affects this body
++    dofid_a = body_dofadr[bodyid] + body_dofnum[bodyid] - 1
++    while dofid_a >= 0:
++      cdof_a = cdof_in[worldid, dofid_a]
++      jac_rot_a = wp.spatial_top(cdof_a)
++      jac_trans_a = wp.spatial_bottom(cdof_a) + wp.cross(jac_rot_a, offset)
++      sub_trans = wp.vec3(0.0)
++      sub_rot = wp.vec3(0.0)
++      dofid_b = dof_parentid[dofid_a]
++      while dofid_b >= 0:
++        minv = Minv_in[worldid, dofid_a, dofid_b]
++        cdof_b = cdof_in[worldid, dofid_b]
++        jac_rot_b = wp.spatial_top(cdof_b)
++        jac_trans_b = wp.spatial_bottom(cdof_b) + wp.cross(jac_rot_b, offset)
++        sub_trans += minv * jac_trans_b
++        sub_rot += minv * jac_rot_b
++        dofid_b = dof_parentid[dofid_b]
++      minv_aa = Minv_in[worldid, dofid_a, dofid_a]
++      A_trans += wp.cw_mul(jac_trans_a, minv_aa * jac_trans_a + 2.0 * sub_trans)
++      A_rot += wp.cw_mul(jac_rot_a, minv_aa * jac_rot_a + 2.0 * sub_rot)
++      dofid_a = dof_parentid[dofid_a]
+ 
+-    dofid = dof_parentid[dofid]
+-
+-
+-@wp.kernel
+-def _compute_body_A_diag_entry(
+-  nv: int,
+-  bodyid_target: int,
+-  row_idx: int,
+-  body_jac_row_in: wp.array2d[float],
+-  result_vec_in: wp.array2d[float],
+-  body_A_diag_out: wp.array3d[float],
+-):
+-  worldid = wp.tid()
+   body_A_diag_id = worldid % body_A_diag_out.shape[0]
+-  # A[row,row] = J[row] · inv(M) · J[row]' = J[row] · result_vec
+-  dot_prod = float(0.0)
+-  for i in range(nv):
+-    dot_prod += body_jac_row_in[worldid, i] * result_vec_in[worldid, i]
+-  body_A_diag_out[body_A_diag_id, bodyid_target, row_idx] = dot_prod
++  for i in range(3):
++    body_A_diag_out[body_A_diag_id, bodyid_target, i] = A_trans[i]
++    body_A_diag_out[body_A_diag_id, bodyid_target, 3 + i] = A_rot[i]
+ 
+ 
+ @wp.kernel
+@@ -2133,38 +2114,28 @@ def _compute_light_pos0(
+ 
+ 
+ @wp.kernel
+-def _copy_actuator_moment(
+-  actid_target: int,
++def _compute_actuator_acc0(
+   moment_rownnz_in: wp.array2d[int],
+   moment_rowadr_in: wp.array2d[int],
+   moment_colind_in: wp.array2d[int],
+   actuator_moment_in: wp.array2d[float],
+-  act_moment_vec_out: wp.array2d[float],
+-):
+-  worldid = wp.tid()
+-  nv = act_moment_vec_out.shape[1]
+-  for i in range(nv):
+-    act_moment_vec_out[worldid, i] = 0.0
+-  rownnz = moment_rownnz_in[worldid, actid_target]
+-  rowadr = moment_rowadr_in[worldid, actid_target]
+-  for i in range(rownnz):
+-    sparseid = rowadr + i
+-    col = moment_colind_in[worldid, sparseid]
+-    act_moment_vec_out[worldid, col] = actuator_moment_in[worldid, sparseid]
+-
+-
+-@wp.kernel
+-def _compute_actuator_acc0(
+-  actid_target: int,
+-  nv: int,
+-  result_vec_in: wp.array2d[float],
++  Minv_in: wp.array3d[float],
+   actuator_acc0_out: wp.array2d[float],
+ ):
+-  worldid = wp.tid()
++  worldid, actid = wp.tid()
++  nv = Minv_in.shape[1]
++  rownnz = moment_rownnz_in[worldid, actid]
++  rowadr = moment_rowadr_in[worldid, actid]
++
++  # ||inv(M) * moment||, accumulating each entry of inv(M) * moment in turn
+   norm_sq = float(0.0)
+   for i in range(nv):
+-    norm_sq += result_vec_in[worldid, i] * result_vec_in[worldid, i]
+-  actuator_acc0_out[worldid, actid_target] = wp.sqrt(norm_sq)
++    value = float(0.0)
++    for q in range(rownnz):
++      sparseid = rowadr + q
++      value += Minv_in[worldid, i, moment_colind_in[worldid, sparseid]] * actuator_moment_in[worldid, sparseid]
++    norm_sq += value * value
++  actuator_acc0_out[worldid, actid] = wp.sqrt(norm_sq)
+ 
+ 
+ @wp.kernel
+@@ -2349,12 +2320,15 @@ def set_const_0(m: types.Model, d: types.Data):
+     unit_vec = wp.zeros((d.nworld, m.nv), dtype=float)
+     result_vec = wp.zeros((d.nworld, m.nv), dtype=float)
+     dof_A_diag = wp.zeros((d.nworld, m.nv), dtype=float)
++    # inv(M), a row per solve: the bodies and the actuators below take products with it
++    # instead of a solve per Jacobian row and per actuator
++    Minv = wp.zeros((d.nworld, m.nv, m.nv), dtype=float)
+ 
+     # TODO(team): more efficient approach instead of looping over nv?
+     for dofid in range(m.nv):
+       wp.launch(_set_unit_vector, dim=d.nworld, inputs=[dofid], outputs=[unit_vec])
+       smooth.solve_m(m, d, result_vec, unit_vec)
+-      wp.launch(_extract_dof_A_diag, dim=d.nworld, inputs=[dofid, result_vec], outputs=[dof_A_diag])
++      wp.launch(_store_minv_row, dim=d.nworld, inputs=[dofid, result_vec], outputs=[Minv, dof_A_diag])
+ 
+     wp.launch(
+       _finalize_dof_invweight0,
+@@ -2366,38 +2340,23 @@ def set_const_0(m: types.Model, d: types.Data):
+   # body_invweight0: computed as mean diagonal of J * inv(M) * J'
+   # where J is the 6xnv body Jacobian (3 rows translation, 3 rows rotation)
+   if m.nv > 0:
+-    body_jac_row = wp.zeros((d.nworld, m.nv), dtype=float)
+-    body_result_vec = wp.zeros((d.nworld, m.nv), dtype=float)
+     body_A_diag = wp.zeros((d.nworld, m.nbody, 6), dtype=float)
+-
+-    # TODO(team): more efficient approach instead of nested iterations?
+-    for bodyid in range(1, m.nbody):
+-      for row_idx in range(6):
+-        wp.launch(
+-          _compute_body_jac_row,
+-          dim=d.nworld,
+-          inputs=[
+-            m.nv,
+-            bodyid,
+-            row_idx,
+-            m.body_parentid,
+-            m.body_rootid,
+-            m.body_dofadr,
+-            m.body_dofnum,
+-            m.dof_parentid,
+-            d.subtree_com,
+-            d.xipos,
+-            d.cdof,
+-          ],
+-          outputs=[body_jac_row],
+-        )
+-        smooth.solve_m(m, d, body_result_vec, body_jac_row)
+-        wp.launch(
+-          _compute_body_A_diag_entry,
+-          dim=d.nworld,
+-          inputs=[m.nv, bodyid, row_idx, body_jac_row, body_result_vec],
+-          outputs=[body_A_diag],
+-        )
++    wp.launch(
++      _compute_body_A_diag,
++      dim=(d.nworld, m.nbody),
++      inputs=[
++        m.body_parentid,
++        m.body_rootid,
++        m.body_dofadr,
++        m.body_dofnum,
++        m.dof_parentid,
++        d.subtree_com,
++        d.xipos,
++        d.cdof,
++        Minv,
++      ],
++      outputs=[body_A_diag],
++    )
+ 
+     wp.launch(
+       _finalize_body_invweight0,
+@@ -2445,18 +2404,12 @@ def set_const_0(m: types.Model, d: types.Data):
+ 
+   # actuator_acc0[i] = ||inv(M) * actuator_moment[i]|| - acceleration from unit actuator force
+   if m.nu > 0 and m.nv > 0:
+-    act_moment_vec = wp.zeros((d.nworld, m.nv), dtype=float)
+-    act_result_vec = wp.zeros((d.nworld, m.nv), dtype=float)
+-
+-    for actid in range(m.nu):
+-      wp.launch(
+-        _copy_actuator_moment,
+-        dim=d.nworld,
+-        inputs=[actid, d.moment_rownnz, d.moment_rowadr, d.moment_colind, d.actuator_moment],
+-        outputs=[act_moment_vec],
+-      )
+-      smooth.solve_m(m, d, act_result_vec, act_moment_vec)
+-      wp.launch(_compute_actuator_acc0, dim=d.nworld, inputs=[actid, m.nv, act_result_vec], outputs=[m.actuator_acc0])
++    wp.launch(
++      _compute_actuator_acc0,
++      dim=(d.nworld, m.nu),
++      inputs=[d.moment_rownnz, d.moment_rowadr, d.moment_colind, d.actuator_moment, Minv],
++      outputs=[m.actuator_acc0],
++    )
+ 
+   # resolve dampratio: compute dof_M0, then convert dampratio to damping
+   if m.nu > 0 and m.nv > 0:
+diff --git a/mujoco_warp/_src/sensor.py b/mujoco_warp/_src/sensor.py
+index 6ebb7c08..89e2bf27 100644
+--- a/mujoco_warp/_src/sensor.py
++++ b/mujoco_warp/_src/sensor.py
+@@ -370,7 +370,7 @@ def _frame_axis(
+     xmat = cam_xmat_in[worldid, objid]
+     axis = wp.vec3(xmat[0, frame_axis], xmat[1, frame_axis], xmat[2, frame_axis])
+   else:  # UNKNOWN
+-    axis = wp.vec3(xmat[0, frame_axis], xmat[1, frame_axis], xmat[2, frame_axis])
++    axis = wp.vec3(0.0)
+ 
+   if refid == -1:
+     return axis
