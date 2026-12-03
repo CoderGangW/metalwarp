@@ -42,9 +42,9 @@ git clone https://github.com/CoderGangW/metalwrap && cd metalwrap
 | `mujoco_warp_v3.8.1` | MuJoCo Warp 3.8.1, which microduck_rl locks | `tools/mujoco_warp_v3.8.1_warp121.patch` |
 | `microduck_rl` | microduck_rl at commit `96a6d9b` | |
 
-It then builds the native library of Warp, which takes a few minutes and downloads Warp's LLVM libraries
-the first time, and installs the packages that microduck_rl locks, PyTorch among them. If you only want
-Warp kernels or MuJoCo Warp, clone the fork and run `uv run build_lib.py` in it instead.
+It then builds the native library of Warp, which downloads Warp's LLVM libraries the first time, and
+installs the packages that microduck_rl locks, PyTorch among them. If you only want Warp kernels or
+MuJoCo Warp, clone the fork and run `uv run build_lib.py` in it instead.
 
 ## Running
 
