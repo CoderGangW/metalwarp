@@ -1,15 +1,20 @@
 diff --git a/src/mjlab/scripts/train.py b/src/mjlab/scripts/train.py
-index 043d159..a9629e5 100644
+index 043d159..09fff07 100644
 --- a/src/mjlab/scripts/train.py
 +++ b/src/mjlab/scripts/train.py
-@@ -162,7 +162,9 @@ def run_train(task_id: str, cfg: TrainConfig, log_dir: Path) -> None:
+@@ -162,7 +162,14 @@ def run_train(task_id: str, cfg: TrainConfig, log_dir: Path) -> None:
      dump_yaml(log_dir / "params" / "env.yaml", env_cfg)
      dump_yaml(log_dir / "params" / "agent.yaml", agent_cfg)
  
 -  runner = runner_cls(env, agent_cfg, str(log_dir), device, **runner_kwargs)
-+  # The policy and its training may use another device than the environment, such as "mps".
++  # The policy and its training may use another device than the environment, such as
++  # "mps".
 +  rl_device = os.environ.get("MJLAB_RL_DEVICE", device)
 +  runner = runner_cls(env, agent_cfg, str(log_dir), rl_device, **runner_kwargs)
++  # rsl_rl averages what the environment logs on the device of its logger, one value of
++  # one step at a time. The values are on the device of the environment, and moving them
++  # to "mps" takes about a second in every iteration.
++  runner.logger.device = device
  
    add_wandb_tags(cfg.agent.wandb_tags)
    runner.add_git_repo_to_log(__file__)

@@ -23,7 +23,10 @@ worktree() {
 # apply_patch <directory> <patch in tools/>: apply a patch unless the checkout already has it
 apply_patch() {
   git -C "$1" apply --reverse --check "$root/tools/$2" 2>/dev/null && return
-  git -C "$1" apply "$root/tools/$2"
+  git -C "$1" apply "$root/tools/$2" && return
+  echo "$1 has changes that tools/$2 does not apply to, such as an older version of that patch." >&2
+  echo "Discard them with 'git -C $1 checkout .' and run this again." >&2
+  exit 1
 }
 
 # The Warp fork with the Metal device. The files that Warp keeps in Git LFS are assets of its examples,
