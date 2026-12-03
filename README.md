@@ -89,14 +89,16 @@ WANDB_MODE=disabled tools/mjlab.sh train Mjlab-Velocity-Flat-Unitree-G1 \
 
 MicroDuck. `MJLAB_RL_DEVICE=mps` puts the policy network on the GPU through PyTorch, and
 `--env.sim.njmax 128` reserves 128 constraint rows for each environment where the task's default is 1,500,
-which the robot never comes near (a simulation that needs more prints a warning):
+which the robot never comes near (a simulation that needs more prints a warning). `MJLAB_ENV_WORKERS=3`
+has three processes step a third of the environments each, which trains about 1.2 times as fast and takes
+4 GB more memory. Leave it out to step them in the process of the trainer, as `--video` needs:
 
 ```sh
 tools/microduck.sh python ../tools/mjlab_metal_env.py Mjlab-Velocity-Flat-MicroDuck --num-envs 64 --sim njmax=128
 
-MJLAB_RL_DEVICE=mps WANDB_MODE=disabled tools/microduck.sh train Mjlab-Velocity-Flat-MicroDuck \
-    --env.scene.num-envs 4096 --env.sim.njmax 128 --env.sim.warp-device metal \
-    --agent.logger tensorboard --gpu-ids None
+MJLAB_ENV_WORKERS=3 MJLAB_RL_DEVICE=mps WANDB_MODE=disabled tools/microduck.sh train \
+    Mjlab-Velocity-Flat-MicroDuck --env.scene.num-envs 4096 --env.sim.njmax 128 \
+    --env.sim.warp-device metal --agent.logger tensorboard --gpu-ids None
 
 tools/microduck.sh tensorboard --logdir logs/rsl_rl/velocity --host 127.0.0.1 --port 6006
 
@@ -121,15 +123,20 @@ Runs vary by 10 to 20% with whatever else the machine is doing.
 | MicroDuck flat velocity | 45,200 to 56,700 | 2,670 |
 | Unitree G1 flat velocity | 55,200 to 60,400 | about 1,600 |
 
-PPO training of the MicroDuck task makes 41,400 to 41,900 steps per second by the clock, 2.3 to 2.4 s for an
-iteration of 24 steps, measured over 30 iterations that resume a trained policy. The rate that the trainer
-prints leaves out the time of its own logging; `tools/ppo_times.py` prints both.
+PPO training of the MicroDuck task makes 48,800 to 49,900 steps per second by the clock with three worker
+processes, 2.0 s for an iteration of 24 steps, and 38,600 to 42,700 in one process, 2.3 to 2.5 s. That is
+from four pairs of runs, one after the other, of 30 iterations that resume a trained policy: the workers
+were 1.14 to 1.29 times as fast. Two workers were 1.09 times as fast in one such pair, and four 1.14 times.
+Training from scratch runs at the same rates, and with two seeds each the mean reward of iterations 100 to
+150 was 78.9 and 81.1 with workers and 80.8 and 80.5 without. The trainer takes 8.1 GB of memory in one
+process and 12.2 GB with three workers. The rate that the trainer prints leaves out the time of its own
+logging; `tools/ppo_times.py` prints both.
 
 A run of 3,000 iterations from scratch, 295 million steps, took 2 h 51 min without a NaN. That was before
 the trainer's logging was taken off the GPU (see the patches below), which was 0.9 s of the 3.4 s of an
-iteration. The policy that it trained stands, turns, and walks at a little more than half of a commanded
-speed, and does the same with the simulation on the CPU: `tools/microduck_eval.py` rolls it out with fixed
-commands on either device.
+iteration, and before the worker processes. The policy that it trained stands, turns, and walks at a little
+more than half of a commanded speed, and does the same with the simulation on the CPU:
+`tools/microduck_eval.py` rolls it out with fixed commands on either device.
 
 The GPU pays off with many environments. With a few the CPU is faster: one Unitree G1 environment takes
 2 ms for a step on the CPU and 15 ms on Metal, and Metal is ahead from 64 environments.
@@ -158,6 +165,10 @@ The design document has the full list, each with the error that it raises.
   the `debug_vis` option of later versions, without which every world computes a site for every environment.
   The trainer's logger averages what the environment logs on the CPU, where those values are: moving them
   to `mps` one at a time, as it does by default, took about a second in every iteration.
+  With `MJLAB_ENV_WORKERS` above one, that many processes step the environments, a share each with a
+  simulation and a seed of its own, and the trainer sees one environment (`mjlab/rl/split_env.py`). About
+  30 ms of the 70 ms of a step do not depend on the number of environments, and mjlab computes
+  observations, rewards, and resets with PyTorch on the CPU: the workers do both side by side.
 - `mujoco_warp_v3.8.1_warp121.patch`, for MuJoCo Warp 3.8.1: one line that Warp 1.21 needs, and
   `set_const_0()` with the inverse inertia in a few launches where the release runs a few hundred. The
   MicroDuck task calls it in nearly every step of a training run.
@@ -174,7 +185,8 @@ The design document has the full list, each with the error that it raises.
 | `microduck_eval.py` | Roll out a trained MicroDuck policy with fixed commands on either device: mean velocity, distance, and falls for each command |
 | `mjlab_metal_profile.py`, `mjlab_step_cprofile.py`, `mjlab_solver_stats.py`, `coop_report.py`, `replay_bench.py` | Where a step spends its time, on the GPU and in Python, and how full its arrays get |
 | `ab8.sh` to `ab11.sh`, `stage7_ops.py` | Paired runs with one stage of the backend turned off, which is how the stages were timed. `ab10.sh` reads an older commit of the fork, so it needs `git -C warp fetch --unshallow` first |
-| `ppo_times.py`, `ab12.sh` | Where a training iteration spends its time, by the clock, and paired runs with the trainer's logger on the GPU as before |
+| `ppo_times.py`, `ab12.sh`, `ab13.sh` | Where a training iteration spends its time, by the clock, and paired runs: with the trainer's logger on the GPU as before, and with and without worker processes |
+| `split_check.py` | Step a small environment that worker processes share, and check that actions, episode lengths, time-outs, logs, and the step counter reach the rows and workers that they are for |
 | `chol_lab.py`, `chol_bench.py`, `msl_lab.py` | Metal kernels written by hand, apart from Warp, to time factorizations and to study the GPU compiler |
 
 Each file starts with what it does and how to call it.
@@ -193,5 +205,5 @@ MuJoCo Warp와 mjlab을 Apple Silicon GPU에서 돌리기 위한 패치와 스�
 - mjlab 과제(Unitree G1 등)와 MicroDuck 학습은 이 저장소의 패치가 더 필요하다. `./setup.sh`가 소스를 정해진 커밋으로 받아 패치를 적용하고 빌드한다.
 - 실행 명령은 위 "Running" 절 그대로다. 학습 로그는 로컬에만 남도록 TensorBoard를 쓰고 wandb를 끈다.
 - 4,096환경 기준 초당 환경 스텝은 MicroDuck 45,200~56,700(CPU 2,670), Unitree G1 55,200~60,400(CPU 약 1,600)이다. 환경이 수십 개 아래면 CPU가 더 빠르다.
-- MicroDuck PPO 학습은 벽시계 기준 초당 41,400~41,900 스텝(반복 1회 2.3~2.4초)이다. 3,000회 학습을 처음부터 끝까지 돌려 서고 걷고 도는 정책을 얻었다(기록 구간을 고치기 전이라 2시간 51분). 다만 명령한 속도의 절반 남짓으로 걷는다.
+- MicroDuck PPO 학습은 환경을 워커 프로세스 3개로 나눠 돌리면(`MJLAB_ENV_WORKERS=3`) 벽시계 기준 초당 48,800~49,900 스텝(반복 1회 2.0초), 한 프로세스로는 38,600~42,700 스텝(2.3~2.5초)이다. 3,000회 학습을 처음부터 끝까지 돌려 서고 걷고 도는 정책을 얻었다(기록 구간을 고치기 전이라 2시간 51분). 다만 명령한 속도의 절반 남짓으로 걷는다.
 - 지원하지 않는 기능과 측정 방법은 포크의 설계 문서에 있다.

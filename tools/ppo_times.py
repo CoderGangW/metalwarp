@@ -2,7 +2,8 @@
 
 The rate that the trainer prints counts the time of collecting steps and of the updates. It leaves out the
 trainer's own logging, so this also prints the rate by the clock. The first three iterations are left out
-of the medians: they compile kernels and save a checkpoint.
+of the medians: they compile kernels and save a checkpoint. With MJLAB_ENV_WORKERS the step of the
+environment is that of the worker processes together (SplitVecEnv.step).
 
 Usage: tools/microduck.sh python ../tools/ppo_times.py [--gpu-log] [--check] <arguments of train>
 --gpu-log  the logger averages what the environment logs on the device of the policy, as it did before the
@@ -20,10 +21,7 @@ from rsl_rl.algorithms import PPO
 from rsl_rl.utils.logger import Logger
 
 from mjlab.rl import MjlabOnPolicyRunner, RslRlVecEnvWrapper
-
-GPU_LOG = "--gpu-log" in sys.argv
-CHECK = "--check" in sys.argv
-sys.argv = [argument for argument in sys.argv if argument not in ("--gpu-log", "--check")]
+from mjlab.rl.split_env import SplitVecEnv
 
 spent = collections.defaultdict(float)  # seconds in each timed call since the last log
 rows = []  # the times of every iteration
@@ -43,22 +41,23 @@ def timed(owner, name):
     setattr(owner, name, wrapper)
 
 
-if GPU_LOG:
+def log_on_gpu():
     log_as_patched = Logger.log
 
-    def log_on_gpu(self, *args, **kwargs):
+    def log(self, *args, **kwargs):
         device, self.device = self.device, kwargs["action_std"].device
         try:
             log_as_patched(self, *args, **kwargs)
         finally:
             self.device = device
 
-    Logger.log = log_on_gpu
+    Logger.log = log
 
-if CHECK:
+
+def log_checked():
     log_unchecked = Logger.log
 
-    def log_checked(self, *args, **kwargs):
+    def log(self, *args, **kwargs):
         device = kwargs["action_std"].device
         assert str(self.device) != str(device), "the logger and the policy share a device, so there is nothing to compare"
         expected = {}
@@ -82,57 +81,72 @@ if CHECK:
             checked["largest difference"] = max(checked["largest difference"], abs(written[tag] - value))
         checked["values"] += len(expected)
 
-    Logger.log = log_checked
-
-for owner, name in (
-    (PPO, "act"),
-    (RslRlVecEnvWrapper, "step"),
-    (PPO, "process_env_step"),
-    (Logger, "process_env_step"),
-    (PPO, "compute_returns"),
-    (PPO, "update"),
-    (MjlabOnPolicyRunner, "save"),
-):
-    timed(owner, name)
-
-log = Logger.log
-last = [None]
+    Logger.log = log
 
 
-def log_and_record(self, *args, **kwargs):
-    start = time.perf_counter()
-    log(self, *args, **kwargs)
-    now = time.perf_counter()
-    row = {
-        **spent,
-        "Logger.log": now - start,
-        "reported collection": kwargs["collect_time"],
-        "reported learning": kwargs["learn_time"],
-        "steps": self.cfg["num_steps_per_env"] * self.num_envs,
-    }
-    if last[0] is not None:
-        row["wall"] = now - last[0]
-    rows.append(row)
-    last[0] = now
-    spent.clear()
+def log_recorded():
+    log = Logger.log
+    last = [None]
+
+    def log_and_record(self, *args, **kwargs):
+        start = time.perf_counter()
+        log(self, *args, **kwargs)
+        now = time.perf_counter()
+        row = {
+            **spent,
+            "Logger.log": now - start,
+            "reported collection": kwargs["collect_time"],
+            "reported learning": kwargs["learn_time"],
+            "steps": self.cfg["num_steps_per_env"] * self.num_envs,
+        }
+        if last[0] is not None:
+            row["wall"] = now - last[0]
+        rows.append(row)
+        last[0] = now
+        spent.clear()
+
+    Logger.log = log_and_record
 
 
-Logger.log = log_and_record
+def main():
+    gpu_log, check = "--gpu-log" in sys.argv, "--check" in sys.argv
+    sys.argv = [argument for argument in sys.argv if argument not in ("--gpu-log", "--check")]
+    if gpu_log:
+        log_on_gpu()
+    if check:
+        log_checked()
+    for owner, name in (
+        (PPO, "act"),
+        (RslRlVecEnvWrapper, "step"),
+        (SplitVecEnv, "step"),
+        (PPO, "process_env_step"),
+        (Logger, "process_env_step"),
+        (PPO, "compute_returns"),
+        (PPO, "update"),
+        (MjlabOnPolicyRunner, "save"),
+    ):
+        timed(owner, name)
+    log_recorded()
 
-from mjlab.scripts.train import main  # noqa: E402
+    from mjlab.scripts.train import main as train
 
-try:
+    try:
+        train()
+    finally:
+        kept = rows[3:]
+        if kept:
+            steps = kept[0].pop("steps")
+            print(f"\nmedians over {len(kept)} iterations, s{', logger on the device of the policy' if gpu_log else ''}:")
+            first = ["wall", "reported collection", "reported learning", "Logger.log"]
+            for name in first + sorted({name for row in kept for name in row} - {*first, "steps"}):
+                values = [row.get(name, 0.0) for row in kept]
+                print(f"  {name:28s} {statistics.median(values):7.3f}   (min {min(values):.3f}, max {max(values):.3f})")
+            if check:
+                print(f"  checked {checked}")
+            reported = statistics.median(row["reported collection"] + row["reported learning"] for row in kept)
+            print(f"  steps per second by the clock: {steps / statistics.median(row['wall'] for row in kept):,.0f}; by the trainer: {steps / reported:,.0f}")
+
+
+# The worker processes of MJLAB_ENV_WORKERS import this file again, and must not train.
+if __name__ == "__main__":
     main()
-finally:
-    kept = rows[3:]
-    if kept:
-        steps = kept[0].pop("steps")
-        print(f"\nmedians over {len(kept)} iterations, s{', logger on the device of the policy' if GPU_LOG else ''}:")
-        first = ["wall", "reported collection", "reported learning", "Logger.log"]
-        for name in first + sorted({name for row in kept for name in row} - {*first, "steps"}):
-            values = [row.get(name, 0.0) for row in kept]
-            print(f"  {name:28s} {statistics.median(values):7.3f}   (min {min(values):.3f}, max {max(values):.3f})")
-        if CHECK:
-            print(f"  checked {checked}")
-        reported = statistics.median(row["reported collection"] + row["reported learning"] for row in kept)
-        print(f"  steps per second by the clock: {steps / statistics.median(row['wall'] for row in kept):,.0f}; by the trainer: {steps / reported:,.0f}")
