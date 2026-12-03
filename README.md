@@ -140,6 +140,16 @@ process and 8.5 GB with three workers. Without `--env.sim.nccdmax 8` it takes 8.
 same speed: three pairs of runs with workers differed by 2% at most, in either direction. The rate that
 the trainer prints leaves out the time of its own logging; `tools/ppo_times.py` prints both.
 
+A worker takes about 60 ms for its share of a step: 40 ms in the calls of the simulation, 6 ms in the
+task's model of the actuators, which PyTorch computes on the CPU, 3.5 ms in the constants that MuJoCo Warp
+recomputes after a reset, and the rest in mjlab's other computation. `tools/worker_toggles.py` measures
+what a change costs there inside one run, by turning it on and off every ten steps. Small launches that
+follow every physics step in a graph of their own cost one process nothing that can be measured and three
+workers 4 microseconds each, so merging kernels of the solver would gain 2 to 4% of a step for 5 to 10 of
+the 18 launches of an iteration. Workers that take turns at the GPU are a quarter slower than workers that
+share it. Neither the kernels nor the actuator model were changed for this; the design document has the
+numbers.
+
 A run of 3,000 iterations from scratch, 295 million steps, took 2 h 51 min without a NaN. That was before
 the trainer's logging was taken off the GPU (see the patches below), which was 0.9 s of the 3.4 s of an
 iteration, and before the worker processes. The policy that it trained stands, turns, and walks at a little
@@ -199,6 +209,7 @@ The design document has the full list, each with the error that it raises.
 | `mjlab_metal_memory.py` | Where the memory of the device goes: the arrays of the simulation, the temporary arrays that each graph keeps, and the footprint of the process |
 | `ab8.sh` to `ab11.sh`, `stage7_ops.py` | Paired runs with one stage of the backend turned off, which is how the stages were timed. `ab10.sh` reads an older commit of the fork, so it needs `git -C warp fetch --unshallow` first |
 | `ppo_times.py`, `ab12.sh`, `ab13.sh`, `ab14.sh` | Where a training iteration spends its time, by the clock, and paired runs: with the trainer's logger on the GPU as before, with and without worker processes, and with and without `nccdmax` |
+| `worker_toggles.py` | What a change costs in a step of worker processes, measured inside one run by turning it on and off: the actuator model computed twice, small launches that follow every physics step, a wait before the actuator model, turns at the GPU, and the recomputed constants as a graph |
 | `split_check.py` | Step a small environment that worker processes share, and check that actions, episode lengths, time-outs, logs, and the step counter reach the rows and workers that they are for |
 | `chol_lab.py`, `chol_bench.py`, `msl_lab.py` | Metal kernels written by hand, apart from Warp, to time factorizations and to study the GPU compiler |
 
@@ -220,5 +231,6 @@ MuJoCo Warp와 mjlab을 Apple Silicon GPU에서 돌리기 위한 패치와 스�
 - 4,096환경 기준 초당 환경 스텝은 MicroDuck 45,200~56,700(CPU 2,670), Unitree G1 55,200~60,400(CPU 약 1,600)이다. 환경이 수십 개 아래면 CPU가 더 빠르다.
 - MicroDuck PPO 학습은 환경을 워커 프로세스 3개로 나눠 돌리면(`MJLAB_ENV_WORKERS=3`) 벽시계 기준 초당 48,800~49,900 스텝(반복 1회 2.0초), 한 프로세스로는 38,600~42,700 스텝(2.3~2.5초)이다. 3,000회 학습을 처음부터 끝까지 돌려 서고 걷고 도는 정책을 얻었다(기록 구간을 고치기 전이라 2시간 51분). 다만 명령한 속도의 절반 남짓으로 걷는다.
 - `--env.sim.nccdmax 8`은 볼록 충돌 계산용 작업 공간을 환경당 35쌍분에서 8쌍분으로 줄인다. 속도는 같고 학습 메모리가 한 프로세스 8.1 → 4.1 GB, 워커 3개 12.2 → 8.5 GB로 준다.
+- 스텝을 더 줄일 후보 둘은 측정만 하고 적용하지 않았다(`tools/worker_toggles.py`). 물리 스텝마다 그래프로 덧붙인 작은 launch는 한 프로세스에서는 잴 수 없을 만큼 싸고 워커 3개에서는 개당 약 4 µs라서, 솔버 커널을 합쳐도 2~4%가 한도다. 과제의 구동기 모델(PyTorch, CPU)은 워커 스텝 약 60 ms 가운데 6 ms다.
 - 작업 중 찾은 Apple GPU 컴파일러 결함 4건은 Apple에 신고했다(FB25816588, FB25816598, FB25816609, FB25816621).
 - 지원하지 않는 기능과 측정 방법은 포크의 설계 문서에 있다.
