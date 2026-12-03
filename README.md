@@ -1,4 +1,4 @@
-# metalwrap
+# metalwarp
 
 Scripts and patches for running [MuJoCo Warp](https://github.com/google-deepmind/mujoco_warp) and
 [mjlab](https://github.com/mujocolab/mjlab) on the GPU of an Apple Silicon Mac, through the experimental
@@ -26,7 +26,7 @@ describes the backend, lists what it does not support, and says how each number 
 You need an Apple Silicon Mac, the Xcode Command Line Tools, `git`, and [uv](https://docs.astral.sh/uv/).
 
 ```sh
-git clone https://github.com/CoderGangW/metalwrap && cd metalwrap
+git clone https://github.com/CoderGangW/metalwarp && cd metalwarp
 ./setup.sh
 ```
 
