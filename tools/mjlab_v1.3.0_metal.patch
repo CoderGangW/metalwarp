@@ -392,7 +392,7 @@ index a77da10..135fac9 100644
        vec=self._ray_vec,  # pyright: ignore[reportArgumentType]
        geomgroup=self._geomgroup,  # pyright: ignore[reportArgumentType]
 diff --git a/src/mjlab/sim/sim.py b/src/mjlab/sim/sim.py
-index e5b29f4..53bba2f 100644
+index e5b29f4..6a292d9 100644
 --- a/src/mjlab/sim/sim.py
 +++ b/src/mjlab/sim/sim.py
 @@ -1,6 +1,7 @@
@@ -412,9 +412,15 @@ index e5b29f4..53bba2f 100644
  from mjlab.utils.nan_guard import NanGuard, NanGuardCfg
  
  if TYPE_CHECKING:
-@@ -151,6 +152,12 @@ class SimulationCfg:
+@@ -150,7 +151,18 @@ class SimulationCfg:
+ 
    Constraint arrays are batched by world: no world may have more than njmax
    constraints. If None, a heuristic value is used."""
++  nccdmax: int | None = None
++  """Number of convex collision detection (CCD) contacts to allocate per world.
++
++  Each CCD contact reserves scratch memory for the EPA and multi-contact solvers.
++  Must not exceed nconmax. If None, it equals nconmax."""
    ls_parallel: bool = True  # Boosts perf quite noticeably.
 +  warp_device: str | None = None
 +  """Warp device that runs the simulation, such as ``"metal"`` for an Apple GPU.
@@ -425,7 +431,7 @@ index e5b29f4..53bba2f 100644
    contact_sensor_maxmatch: int = 64
    mujoco: MujocoCfg = field(default_factory=MujocoCfg)
    nan_guard: NanGuardCfg = field(default_factory=NanGuardCfg)
-@@ -183,7 +190,7 @@ class Simulation:
+@@ -183,7 +195,7 @@ class Simulation:
    ):
      self.cfg = cfg
      self.device = device
@@ -434,7 +440,7 @@ index e5b29f4..53bba2f 100644
      self.num_envs = num_envs
      self._default_model_fields: dict[str, torch.Tensor] = {}
      self._expanded_fields: set[str] = set()
-@@ -199,6 +206,11 @@ class Simulation:
+@@ -199,12 +211,18 @@ class Simulation:
        self._wp_model = mjwarp.put_model(self._mj_model)
        self._wp_model.opt.ls_parallel = cfg.ls_parallel
        self._wp_model.opt.contact_sensor_maxmatch = cfg.contact_sensor_maxmatch
@@ -446,7 +452,14 @@ index e5b29f4..53bba2f 100644
  
        self._wp_data = mjwarp.put_data(
          self._mj_model,
-@@ -249,7 +261,9 @@ class Simulation:
+         self._mj_data,
+         nworld=self.num_envs,
+         nconmax=self.cfg.nconmax,
++        nccdmax=self.cfg.nccdmax,
+         njmax=self.cfg.njmax,
+       )
+ 
+@@ -249,7 +267,9 @@ class Simulation:
          with wp.ScopedCapture() as capture:
            mjwarp.reset_data(self.wp_model, self.wp_data, reset=self._reset_mask_wp)
          self.reset_graph = capture.graph
@@ -457,7 +470,7 @@ index e5b29f4..53bba2f 100644
            with wp.ScopedCapture() as capture:
              self._sense_kernel()
            self.sense_graph = capture.graph
-@@ -342,6 +356,7 @@ class Simulation:
+@@ -342,6 +362,7 @@ class Simulation:
      fn = getattr(mjwarp, level.name)
      with wp.ScopedDevice(self.wp_device):
        fn(self._wp_model, self._wp_data)
@@ -465,7 +478,7 @@ index e5b29f4..53bba2f 100644
  
    def forward(self) -> None:
      with wp.ScopedDevice(self.wp_device):
-@@ -349,6 +364,7 @@ class Simulation:
+@@ -349,6 +370,7 @@ class Simulation:
          wp.capture_launch(self.forward_graph)
        else:
          mjwarp.forward(self.wp_model, self.wp_data)
@@ -473,7 +486,7 @@ index e5b29f4..53bba2f 100644
  
    def step(self) -> None:
      with wp.ScopedDevice(self.wp_device):
-@@ -357,6 +373,9 @@ class Simulation:
+@@ -357,6 +379,9 @@ class Simulation:
            wp.capture_launch(self.step_graph)
          else:
            mjwarp.step(self.wp_model, self.wp_data)
@@ -483,7 +496,7 @@ index e5b29f4..53bba2f 100644
  
    def reset(self, env_ids: torch.Tensor | None = None) -> None:
      with wp.ScopedDevice(self.wp_device):
-@@ -370,6 +389,7 @@ class Simulation:
+@@ -370,6 +395,7 @@ class Simulation:
          wp.capture_launch(self.reset_graph)
        else:
          mjwarp.reset_data(self.wp_model, self.wp_data, reset=self._reset_mask_wp)
@@ -491,7 +504,7 @@ index e5b29f4..53bba2f 100644
  
    def set_sensor_context(self, ctx: SensorContext) -> None:
      """Wire a SensorContext for camera/raycast sensing.
-@@ -393,7 +413,9 @@ class Simulation:
+@@ -393,7 +419,9 @@ class Simulation:
      ctx = self._sensor_context
      ctx.prepare()
  
@@ -502,7 +515,7 @@ index e5b29f4..53bba2f 100644
        if self.use_cuda_graph and self.sense_graph is not None:
          wp.capture_launch(self.sense_graph)
        else:
-@@ -403,16 +425,49 @@ class Simulation:
+@@ -403,16 +431,58 @@ class Simulation:
  
    # Private methods.
  
@@ -525,8 +538,9 @@ index e5b29f4..53bba2f 100644
 +    if nefc > self._wp_data.njmax:
 +      warnings.warn(f"nefc overflow - please increase njmax to {nefc}", stacklevel=2)
 +    naconmax = self._wp_data.naconmax
++    pairs = int(self.data.ncollision[0])
 +    for phase, count in (
-+      ("broadphase", int(self.data.ncollision[0])),
++      ("broadphase", pairs),
 +      ("narrowphase", int(self.data.nacon[0])),
 +    ):
 +      if count > naconmax:
@@ -536,6 +550,14 @@ index e5b29f4..53bba2f 100644
 +          f"{count}",
 +          stacklevel=2,
 +        )
++    # How many pairs the convex collision kernels took is gone with the step, but each
++    # takes one pair of the broadphase at most: with room for all of them, none is lost.
++    pairs = min(pairs, naconmax)
++    if pairs > self._wp_data.naccdmax:
++      nccdmax = -(-pairs // self.num_envs)
++      warnings.warn(
++        f"CCD overflow possible - please increase nccdmax to {nccdmax}", stacklevel=2
++      )
 +
    def _sense_kernel(self) -> None:
      """GPU kernel sequence for sensing (captured in sense_graph)."""
@@ -554,7 +576,7 @@ index e5b29f4..53bba2f 100644
        ctx.unpack_rgb()
  
      for sensor in ctx.raycast_sensors:
-@@ -420,6 +475,8 @@ class Simulation:
+@@ -420,6 +490,8 @@ class Simulation:
  
    def _should_use_cuda_graph(self) -> bool:
      """Determine if CUDA graphs can be used based on device and driver version."""

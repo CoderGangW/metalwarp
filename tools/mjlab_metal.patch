@@ -14,7 +14,7 @@ index e303078..cc10599 100644
        vec=self._ray_vec,  # ty: ignore[invalid-argument-type]
        geomgroup=self._geomgroup,
 diff --git a/src/mjlab/sim/sim.py b/src/mjlab/sim/sim.py
-index deff61b..69ddd2d 100644
+index deff61b..cc576cc 100644
 --- a/src/mjlab/sim/sim.py
 +++ b/src/mjlab/sim/sim.py
 @@ -14,7 +14,7 @@ import warp as wp
@@ -127,7 +127,7 @@ index deff61b..69ddd2d 100644
        if self.use_cuda_graph and self.sense_graph is not None:
          wp.capture_launch(self.sense_graph)
        else:
-@@ -560,20 +592,53 @@ class Simulation:
+@@ -560,20 +592,62 @@ class Simulation:
  
    # Private methods.
  
@@ -154,8 +154,9 @@ index deff61b..69ddd2d 100644
 +    if nefc > self._wp_data.njmax:
 +      warnings.warn(f"nefc overflow - please increase njmax to {nefc}", stacklevel=2)
 +    naconmax = self._wp_data.naconmax
++    pairs = int(self.data.ncollision[0])
 +    for phase, count in (
-+      ("broadphase", int(self.data.ncollision[0])),
++      ("broadphase", pairs),
 +      ("narrowphase", int(self.data.nacon[0])),
 +    ):
 +      if count > naconmax:
@@ -165,6 +166,14 @@ index deff61b..69ddd2d 100644
 +          f"{count}",
 +          stacklevel=2,
 +        )
++    # How many pairs the convex collision kernels took is gone with the step, but each
++    # takes one pair of the broadphase at most: with room for all of them, none is lost.
++    pairs = min(pairs, naconmax)
++    if pairs > self._wp_data.naccdmax:
++      nccdmax = -(-pairs // self.num_envs)
++      warnings.warn(
++        f"CCD overflow possible - please increase nccdmax to {nccdmax}", stacklevel=2
++      )
 +
    def _sense_kernel(self) -> None:
      """GPU kernel sequence for sensing (captured in sense_graph)."""
@@ -183,7 +192,7 @@ index deff61b..69ddd2d 100644
        ctx.unpack_rgb()
  
      for sensor in ctx.raycast_sensors:
-@@ -581,6 +646,10 @@ class Simulation:
+@@ -581,6 +655,10 @@ class Simulation:
  
    def _can_capture_graphs(self) -> bool:
      """Whether Warp can capture graphs on this device."""

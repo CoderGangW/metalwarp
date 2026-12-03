@@ -89,16 +89,19 @@ WANDB_MODE=disabled tools/mjlab.sh train Mjlab-Velocity-Flat-Unitree-G1 \
 
 MicroDuck. `MJLAB_RL_DEVICE=mps` puts the policy network on the GPU through PyTorch, and
 `--env.sim.njmax 128` reserves 128 constraint rows for each environment where the task's default is 1,500,
-which the robot never comes near (a simulation that needs more prints a warning). `MJLAB_ENV_WORKERS=3`
-has three processes step a third of the environments each, which trains about 1.2 times as fast and takes
-4 GB more memory. Leave it out to step them in the process of the trainer, as `--video` needs:
+which the robot never comes near. `--env.sim.nccdmax 8` reserves the scratch memory of convex collisions
+for 8 pairs of geoms in each environment where the default is the 35 contacts of the task's `nconmax`: the
+broadphase finds fewer than 3 pairs in an environment, and that memory was 4 of the 8 GB of a training
+run. A simulation that needs more of either prints a warning. `MJLAB_ENV_WORKERS=3` has three processes
+step a third of the environments each, which trains about 1.2 times as fast and takes 4 GB more memory.
+Leave it out to step them in the process of the trainer, as `--video` needs:
 
 ```sh
 tools/microduck.sh python ../tools/mjlab_metal_env.py Mjlab-Velocity-Flat-MicroDuck --num-envs 64 --sim njmax=128
 
 MJLAB_ENV_WORKERS=3 MJLAB_RL_DEVICE=mps WANDB_MODE=disabled tools/microduck.sh train \
     Mjlab-Velocity-Flat-MicroDuck --env.scene.num-envs 4096 --env.sim.njmax 128 \
-    --env.sim.warp-device metal --agent.logger tensorboard --gpu-ids None
+    --env.sim.nccdmax 8 --env.sim.warp-device metal --agent.logger tensorboard --gpu-ids None
 
 tools/microduck.sh tensorboard --logdir logs/rsl_rl/velocity --host 127.0.0.1 --port 6006
 
@@ -123,14 +126,19 @@ Runs vary by 10 to 20% with whatever else the machine is doing.
 | MicroDuck flat velocity | 45,200 to 56,700 | 2,670 |
 | Unitree G1 flat velocity | 55,200 to 60,400 | about 1,600 |
 
+More environments step at a higher rate, because about 30 ms of a step do not depend on their number. In
+two runs each, one after the other, the MicroDuck task made 56,900 to 57,600 steps per second with 4,096
+environments, 74,000 to 74,400 with 8,192, and 85,800 to 86,800 with 16,384.
+
 PPO training of the MicroDuck task makes 48,800 to 49,900 steps per second by the clock with three worker
 processes, 2.0 s for an iteration of 24 steps, and 38,600 to 42,700 in one process, 2.3 to 2.5 s. That is
 from four pairs of runs, one after the other, of 30 iterations that resume a trained policy: the workers
 were 1.14 to 1.29 times as fast. Two workers were 1.09 times as fast in one such pair, and four 1.14 times.
 Training from scratch runs at the same rates, and with two seeds each the mean reward of iterations 100 to
-150 was 78.9 and 81.1 with workers and 80.8 and 80.5 without. The trainer takes 8.1 GB of memory in one
-process and 12.2 GB with three workers. The rate that the trainer prints leaves out the time of its own
-logging; `tools/ppo_times.py` prints both.
+150 was 78.9 and 81.1 with workers and 80.8 and 80.5 without. The trainer takes 4.1 GB of memory in one
+process and 8.5 GB with three workers. Without `--env.sim.nccdmax 8` it takes 8.1 GB and 12.2 GB, at the
+same speed: three pairs of runs with workers differed by 2% at most, in either direction. The rate that
+the trainer prints leaves out the time of its own logging; `tools/ppo_times.py` prints both.
 
 A run of 3,000 iterations from scratch, 295 million steps, took 2 h 51 min without a NaN. That was before
 the trainer's logging was taken off the GPU (see the patches below), which was 0.9 s of the 3.4 s of an
@@ -147,8 +155,9 @@ The GPU pays off with many environments. With a few the CPU is faster: one Unitr
 - No `float64`, BVH, meshes, hash grids, volumes, or textures. Ray-cast sensors run on the CPU.
 - MuJoCo Warp models with up to 48 degrees of freedom.
 - `wp.printf()` prints nothing in a kernel on Metal.
-- The backend works around defects of the Apple GPU compiler that were found on this machine. Other chips
-  and versions of macOS are untested.
+- The backend works around defects of the Apple GPU compiler that were found on this machine, and that
+  were reported to Apple as FB25816588, FB25816598, FB25816609, and FB25816621. Other chips and versions
+  of macOS are untested.
 
 The design document has the full list, each with the error that it raises.
 
@@ -160,9 +169,12 @@ The design document has the full list, each with the error that it raises.
   solver iterations. Ray casts on the CPU over the same memory. Blocks of 64 threads for the Cholesky
   kernels of models with more than 32 degrees of freedom. A warning when a simulation has more constraints
   or contacts than its arrays hold, which MuJoCo Warp reports from a kernel and which is therefore silent
-  on Metal.
+  on Metal. For the pairs of convex collisions it warns when the broadphase found more pairs than their
+  scratch memory holds, since the number that those collisions took is not kept.
 - `mjlab_v1.3.0_metal.patch`, for mjlab 1.3.0: the same without the block size, plus `MJLAB_RL_DEVICE`, and
-  the `debug_vis` option of later versions, without which every world computes a site for every environment.
+  two options of later versions: `debug_vis`, without which every world computes a site for every
+  environment, and `nccdmax`, without which MuJoCo Warp reserves scratch memory for as many pairs of convex
+  geoms as an environment may have contacts.
   The trainer's logger averages what the environment logs on the CPU, where those values are: moving them
   to `mps` one at a time, as it does by default, took about a second in every iteration.
   With `MJLAB_ENV_WORKERS` above one, that many processes step the environments, a share each with a
@@ -184,8 +196,9 @@ The design document has the full list, each with the error that it raises.
 | `microduck_play.py` | The viewer for mjlab 1.3.0 tasks, served on this machine only |
 | `microduck_eval.py` | Roll out a trained MicroDuck policy with fixed commands on either device: mean velocity, distance, and falls for each command |
 | `mjlab_metal_profile.py`, `mjlab_step_cprofile.py`, `mjlab_solver_stats.py`, `coop_report.py`, `replay_bench.py` | Where a step spends its time, on the GPU and in Python, and how full its arrays get |
+| `mjlab_metal_memory.py` | Where the memory of the device goes: the arrays of the simulation, the temporary arrays that each graph keeps, and the footprint of the process |
 | `ab8.sh` to `ab11.sh`, `stage7_ops.py` | Paired runs with one stage of the backend turned off, which is how the stages were timed. `ab10.sh` reads an older commit of the fork, so it needs `git -C warp fetch --unshallow` first |
-| `ppo_times.py`, `ab12.sh`, `ab13.sh` | Where a training iteration spends its time, by the clock, and paired runs: with the trainer's logger on the GPU as before, and with and without worker processes |
+| `ppo_times.py`, `ab12.sh`, `ab13.sh`, `ab14.sh` | Where a training iteration spends its time, by the clock, and paired runs: with the trainer's logger on the GPU as before, with and without worker processes, and with and without `nccdmax` |
 | `split_check.py` | Step a small environment that worker processes share, and check that actions, episode lengths, time-outs, logs, and the step counter reach the rows and workers that they are for |
 | `chol_lab.py`, `chol_bench.py`, `msl_lab.py` | Metal kernels written by hand, apart from Warp, to time factorizations and to study the GPU compiler |
 
@@ -206,4 +219,6 @@ MuJoCo Warp와 mjlab을 Apple Silicon GPU에서 돌리기 위한 패치와 스�
 - 실행 명령은 위 "Running" 절 그대로다. 학습 로그는 로컬에만 남도록 TensorBoard를 쓰고 wandb를 끈다.
 - 4,096환경 기준 초당 환경 스텝은 MicroDuck 45,200~56,700(CPU 2,670), Unitree G1 55,200~60,400(CPU 약 1,600)이다. 환경이 수십 개 아래면 CPU가 더 빠르다.
 - MicroDuck PPO 학습은 환경을 워커 프로세스 3개로 나눠 돌리면(`MJLAB_ENV_WORKERS=3`) 벽시계 기준 초당 48,800~49,900 스텝(반복 1회 2.0초), 한 프로세스로는 38,600~42,700 스텝(2.3~2.5초)이다. 3,000회 학습을 처음부터 끝까지 돌려 서고 걷고 도는 정책을 얻었다(기록 구간을 고치기 전이라 2시간 51분). 다만 명령한 속도의 절반 남짓으로 걷는다.
+- `--env.sim.nccdmax 8`은 볼록 충돌 계산용 작업 공간을 환경당 35쌍분에서 8쌍분으로 줄인다. 속도는 같고 학습 메모리가 한 프로세스 8.1 → 4.1 GB, 워커 3개 12.2 → 8.5 GB로 준다.
+- 작업 중 찾은 Apple GPU 컴파일러 결함 4건은 Apple에 신고했다(FB25816588, FB25816598, FB25816609, FB25816621).
 - 지원하지 않는 기능과 측정 방법은 포크의 설계 문서에 있다.

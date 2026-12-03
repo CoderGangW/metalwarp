@@ -1,9 +1,11 @@
 """Print how full the constraint and contact arrays of an mjlab task get and how many iterations its solver needs.
 
 Reads, after every physics step and every forward call of the environment, the number of constraint rows
-of each world (against njmax), the contacts of each world (against the total that nconmax allows), and
-the iterations that the solver ran for each world. A loop that stops once every world has converged runs
-as many iterations as the slowest world of the step, so that maximum is printed as a distribution too.
+of each world (against njmax), the contacts of each world (against the total that nconmax allows), the
+pairs of geoms that the broadphase found, and the iterations that the solver ran for each world. The
+convex collisions take some of those pairs, and nccdmax is the room that they have for them in each world.
+A loop that stops once every world has converged runs as many iterations as the slowest world of the step,
+so that maximum is printed as a distribution too.
 
 Usage: tools/microduck.sh python <this file> <task> [--num-envs N] [--steps N] [--action-scale X]
        [--sim key=value ...] [--device metal|cpu]
@@ -36,7 +38,7 @@ def main():
         key, value = setting.split("=")
         setattr(cfg.sim, key, int(value))
 
-    records = []  # per simulation call: (nefc per world, contacts per world, iterations per world)
+    records = []  # per simulation call: (nefc per world, contacts per world, iterations per world, pairs of all worlds)
 
     def recorded(call):
         def wrapper(self):
@@ -49,6 +51,7 @@ def main():
                     data.nefc[:].clone(),
                     torch.bincount(worlds, minlength=args.num_envs),
                     data.solver_niter[:].clone(),
+                    int(data.ncollision[0]),
                 )
             )
 
@@ -92,6 +95,11 @@ def main():
     line("constraint rows per world", nefc, data.njmax)
     line("contacts per world", contacts, f"{data.naconmax} in total")
     print(f"contacts of all worlds, largest: {contacts.sum(dim=1).max():.0f} of {data.naconmax}")
+    pairs = max(record[3] for record in records)
+    print(
+        f"pairs of the broadphase, all worlds, largest: {pairs} ({pairs / args.num_envs:.2f} per world); the convex "
+        f"collisions have room for {data.naccdmax} ({data.naccdmax / args.num_envs:.0f} per world)"
+    )
 
     limit = model.opt.iterations
     counts = torch.bincount(iterations.flatten().long(), minlength=limit + 1)
