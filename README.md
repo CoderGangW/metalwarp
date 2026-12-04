@@ -15,7 +15,7 @@ On an Apple Silicon Mac, a wheel of the fork takes the place of the `warp-lang` 
 and Xcode is not needed:
 
 ```sh
-pip install "https://github.com/CoderGangW/metalwarp/releases/download/v0.1.0/warp_lang-1.21.0.dev0%2Bmetal.1-py3-none-macosx_11_0_arm64.whl"
+pip install "https://github.com/CoderGangW/metalwarp/releases/download/v0.2.0/warp_lang-1.21.0.dev0%2Bmetal.2-py3-none-macosx_11_0_arm64.whl"
 ```
 
 | To run | Install |
@@ -25,7 +25,7 @@ pip install "https://github.com/CoderGangW/metalwarp/releases/download/v0.1.0/wa
 | mjlab tasks, such as velocity tracking with the Unitree G1 | the wheel and `"mjlab @ git+https://github.com/CoderGangW/mjlab@metal"` |
 | Training [MicroDuck](https://github.com/pollen-robotics/microduck_rl) | `./setup.sh` in a clone of this repository, see below |
 
-The wheel is the whole fork under the name of the stock package, as version `1.21.0.dev0+metal.1`. Packages
+The wheel is the whole fork under the name of the stock package, as version `1.21.0.dev0+metal.2`. Packages
 that depend on `warp-lang` use it as they are, and an environment holds one Warp: installing `warp-lang`
 from PyPI again puts the stock package back. The [releases](https://github.com/CoderGangW/metalwarp/releases)
 say what was checked before each wheel, and which tests of MuJoCo Warp fail on Metal.
@@ -213,14 +213,26 @@ The GPU pays off with many environments. With a few the CPU is faster: one Unitr
 - No `float64`, BVH, meshes, hash grids, volumes, or textures. Ray-cast sensors run on the CPU.
 - MuJoCo Warp models with up to 48 degrees of freedom.
 - `wp.printf()` prints nothing in a kernel on Metal.
-- Of MuJoCo Warp's features, these raise an error on Metal: heightfield, SDF, and flex collisions, islands
-  and sleeping, elliptic friction cones with the sparse solver, and rendering.
-- Of the tests of MuJoCo Warp 4.0.1, the first 6 of 32 modules have run with Metal as the default device.
-  Of their 530 tests, 439 pass, 63 fail on the CPU as well, and 28 fail on Metal only, among them five of
-  the convex collisions: a capsule against a mesh finds one contact where two are expected.
-- A kernel that keeps the GPU busy stalls the whole machine. The seventh of those modules,
-  `derivative_test`, did so until macOS restarted the Mac, and the remaining modules have not been run.
-  Save your work before you run kernels on Metal that have not run there before.
+- Of MuJoCo Warp's features, these raise an error on Metal: heightfield, SDF, and flex collisions and flex
+  bodies, islands and sleeping, elliptic friction cones with the sparse solver, rendering and ray casts,
+  tactile sensors, free bodies in the implicit integrators and in the gyroscopic term of the discrete one,
+  deterministic mode, and `wp.capture_while()` and `wp.capture_if()` inside a graph.
+- All 2,657 tests of MuJoCo Warp 4.0.1, in 32 modules, ran with Metal as the default device in 20
+  minutes: 1,557 pass, 1,080 failures are on Metal only, and 27 on the CPU as well (a failure is a test, a
+  subtest, or the setup of a class). 1,068 of the 1,080 are the error of a feature that the device lacks,
+  735 of them vectors or matrices of more than 32 components. 12 are results that differ from the CPU, all
+  in the convex collisions: ten tests of a capsule, box, or mesh against a mesh and of a cylinder against a
+  box find one contact where two or four are expected, two meshes that overlap by 0.107 get a distance of
+  0, and one distance is 7e-8 off where 5e-8 is allowed.
+- A kernel that does not end stalls the whole machine. `derivative_test` did so on 2026-12-04 until macOS
+  restarted the Mac: `wp.array()` wrote host data into the buffer of a freed array that queued kernels
+  still read, and a loop of one of them never ended. The wheel of release `v0.1.0` has that defect, and
+  that of `v0.2.0` and the source of the fork have the fix, a wait before the copy. Since the fix, the 32
+  modules ran to their end with a loop limit that no kernel reached, and `derivative_test` without one.
+  `wp.config.metal_loop_limit` makes a thread leave its loops after that many iterations and names the
+  kernel in an error, and `tools/mjwarp_metal_tests.py` sets it and ends a process that has waited 30 s for
+  the GPU, which frees the GPU. Use both for kernels that have not run on Metal before, and save your work
+  first.
 - The backend works around defects of the Apple GPU compiler that were found on this machine, and that
   were reported to Apple as FB25816588, FB25816598, FB25816609, and FB25816621. Other chips and versions
   of macOS are untested.
@@ -276,7 +288,7 @@ The design document has the full list, each with the error that it raises.
 | `split_check.py` | Step a small environment that worker processes share, and check that actions, episode lengths, time-outs, logs, and the step counter reach the rows and workers that they are for, and that the steps that the trainer stores when the workers choose the actions are theirs, with the log-probabilities of the actor that the trainer has |
 | `release.sh` | Build a wheel of the fork and check it in a new environment: the fork's Metal tests as the wheel ships them, and the two checks below |
 | `mjwarp_metal_gate.py` | MuJoCo Warp models of 20 to 48 degrees of freedom on Metal against the CPU and against MuJoCo itself, and a model of 81 that must raise an error. It fails when one is off |
-| `mjwarp_metal_tests.py` | Every test of MuJoCo Warp with Metal as the default device, and those that fail there once more on the CPU |
+| `mjwarp_metal_tests.py` | Every test of MuJoCo Warp with Metal as the default device, and those that fail there once more on the CPU. Sets a loop limit, logs every test before it starts, and ends a process that waits 30 s for the GPU |
 | `chol_lab.py`, `chol_bench.py`, `msl_lab.py` | Metal kernels written by hand, apart from Warp, to time factorizations and to study the GPU compiler |
 
 Each file starts with what it does and how to call it.

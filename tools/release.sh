@@ -5,8 +5,9 @@
 #   2. tools/mjwarp_metal_gate.py: MuJoCo Warp models of 20 to 48 degrees of freedom on Metal against the
 #      CPU and against MuJoCo, and a model of 81 that must raise an error
 #   3. with --tests, tools/mjwarp_metal_tests.py: every test of MuJoCo Warp with Metal as the default
-#      device. Its failures are listed in dist/mjwarp_tests.txt and do not fail the release. Read the
-#      warning at the top of that tool first: one of those tests has stalled the GPU and restarted the Mac.
+#      device, about 20 minutes. Its failures are listed in dist/mjwarp_tests.txt and do not fail the
+#      release. Read the top of that tool first: one of those tests has stalled the GPU and restarted the
+#      Mac, and the tool sets a loop limit and ends a process that waits 30 s for the GPU.
 # It needs the sources that `setup.sh --source` fetches, and it uploads nothing.
 # Usage: tools/release.sh [--tests]            build dist/warp_lang-<version>-*.whl and check it
 #        tools/release.sh [--tests] <wheel>    check a wheel that is already built

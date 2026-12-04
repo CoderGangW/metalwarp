@@ -37,7 +37,7 @@ fetch microduck_rl https://github.com/pollen-robotics/microduck_rl 96a6d9b4b4947
 if [ "$1" != "--source" ]; then
   # The wheel of the Warp fork, and the branches that tools/mjlab_v1.3.0_metal.patch and
   # tools/mujoco_warp_v3.8.1_warp121.patch are the differences of.
-  wheel="https://github.com/CoderGangW/metalwarp/releases/download/v0.1.0/warp_lang-1.21.0.dev0%2Bmetal.1-py3-none-macosx_11_0_arm64.whl"
+  wheel="https://github.com/CoderGangW/metalwarp/releases/download/v0.2.0/warp_lang-1.21.0.dev0%2Bmetal.2-py3-none-macosx_11_0_arm64.whl"
   # The packages that microduck_rl locks, whose downloads are large, hence the longer timeout. The three
   # that follow take the place of the releases among them, so the launcher runs without another sync.
   (cd microduck_rl && UV_HTTP_TIMEOUT=600 uv sync && uv pip install --no-deps "warp-lang @ $wheel" \
