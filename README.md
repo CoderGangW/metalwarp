@@ -98,9 +98,9 @@ step a third of the environments each, which trains about 1.2 times as fast and 
 policy on the CPU, and take the 24 steps of an iteration without waiting for the trainer or for the other
 workers, which is another 1.13 to 1.19 times as fast. The policy then sees the observations of an iteration
 normalized with the statistics from its start, where the trainer updates them after every step, and each
-worker draws its own random numbers. It is for PPO with a feed-forward policy, and it was compared with the
-trainer's choice over the first 150 iterations of training, not over a whole run. Leave both out to step
-the environments in the process of the trainer, as `--video` needs:
+worker draws its own random numbers. It is for PPO with a feed-forward policy. A run of 3,000 iterations
+with it logged the curves of a run without it and trained a policy of the same kind (see below). Leave both
+out to step the environments in the process of the trainer, as `--video` needs:
 
 ```sh
 tools/microduck.sh python ../tools/mjlab_metal_env.py Mjlab-Velocity-Flat-MicroDuck --num-envs 64 --sim njmax=128
@@ -167,11 +167,20 @@ the 18 launches of an iteration. Workers that take turns at the GPU are a quarte
 share it. Neither the kernels nor the actuator model were changed for this; the design document has the
 numbers.
 
-A run of 3,000 iterations from scratch, 295 million steps, took 2 h 51 min without a NaN. That was before
-the trainer's logging was taken off the GPU (see the patches below), which was 0.9 s of the 3.4 s of an
-iteration, and before the worker processes. The policy that it trained stands, turns, and walks at a little
-more than half of a commanded speed, and does the same with the simulation on the CPU:
-`tools/microduck_eval.py` rolls it out with fixed commands on either device.
+A run of 3,000 iterations from scratch, 295 million steps, takes 1 h 30 min with three workers that choose
+the actions, without a NaN. The first such run took 2 h 51 min: that was before the trainer's logging was
+taken off the GPU (see the patches below), which was 0.9 s of the 3.4 s of an iteration, and before the
+worker processes. The two runs log the same curves. Over spans of 500 iterations their mean rewards are
+within 1% of each other up to iteration 2,500, and over the last 500 the later run logged 110.4 where the
+first logged 113.7.
+
+Either policy stands, turns, and walks at a little more than half of a commanded speed.
+`tools/microduck_eval.py` rolls a policy out with fixed commands, 128 robots for each. Commanded 0.4 m/s
+forward, the robots of the later run walked at 0.21 m/s and those of the first at 0.23 m/s; commanded to
+turn at 0.5 rad/s, they turned at 0.39 and 0.21 rad/s, and at 1 rad/s both at 0.82 rad/s. One of 1,024
+robots fell in 20 s for each, and 60 and 81 with the pushes of training. The two runs differ in their
+random numbers as two seeds do, so these differences are not known to be the option's. The first policy
+does the same with the simulation on the CPU, which the tool can also roll out on.
 
 The GPU pays off with many environments. With a few the CPU is faster: one Unitree G1 environment takes
 2 ms for a step on the CPU and 15 ms on Metal, and Metal is ahead from 64 environments.
@@ -253,8 +262,8 @@ MuJoCo Warp와 mjlab을 Apple Silicon GPU에서 돌리기 위한 패치와 스�
 - mjlab 과제(Unitree G1 등)와 MicroDuck 학습은 이 저장소의 패치가 더 필요하다. `./setup.sh`가 소스를 정해진 커밋으로 받아 패치를 적용하고 빌드한다.
 - 실행 명령은 위 "Running" 절 그대로다. 학습 로그는 로컬에만 남도록 TensorBoard를 쓰고 wandb를 끈다.
 - 4,096환경 기준 초당 환경 스텝은 MicroDuck 45,200~56,700(CPU 2,670), Unitree G1 55,200~60,400(CPU 약 1,600)이다. 환경이 수십 개 아래면 CPU가 더 빠르다.
-- MicroDuck PPO 학습은 벽시계 기준으로, 환경을 나눠 맡은 워커 프로세스 3개가 행동까지 직접 고르면(`MJLAB_ENV_WORKERS=3 MJLAB_WORKERS_ACT=1`) 초당 56,600~57,800 스텝(반복 1회 1.7초), 워커 3개가 스텝마다 트레이너를 기다리면 47,600~50,000 스텝(2.0초), 한 프로세스로는 38,600~42,700 스텝(2.3~2.5초)이다. 3,000회 학습을 처음부터 끝까지 돌려 서고 걷고 도는 정책을 얻었다(기록 구간을 고치기 전이라 2시간 51분). 다만 명령한 속도의 절반 남짓으로 걷는다.
-- `MJLAB_WORKERS_ACT=1`에서는 워커가 CPU에 둔 정책 사본으로 한 반복의 24스텝을 서로 기다리지 않고 진행한다. 그 반복 동안 관측 정규화 통계는 반복 시작 때 값으로 고정되고, 난수는 워커마다 따로다. 처음부터 150회 학습한 보상 곡선은 시드 2개에서 기존 방식과 같았고, 3,000회 전체 학습은 이 방식으로 돌려 보지 않았다. PPO와 순방향 정책 전용이다.
+- MicroDuck PPO 학습은 벽시계 기준으로, 환경을 나눠 맡은 워커 프로세스 3개가 행동까지 직접 고르면(`MJLAB_ENV_WORKERS=3 MJLAB_WORKERS_ACT=1`) 초당 56,600~57,800 스텝(반복 1회 1.7초), 워커 3개가 스텝마다 트레이너를 기다리면 47,600~50,000 스텝(2.0초), 한 프로세스로는 38,600~42,700 스텝(2.3~2.5초)이다. 3,000회 학습은 워커가 행동을 고르는 방식으로 1시간 30분이 걸린다(워커와 기록 구간 수정 전에는 2시간 51분). 두 번 모두 서고 걷고 도는 정책을 얻었다. 다만 명령한 속도의 절반 남짓으로 걷는다.
+- `MJLAB_WORKERS_ACT=1`에서는 워커가 CPU에 둔 정책 사본으로 한 반복의 24스텝을 서로 기다리지 않고 진행한다. 그 반복 동안 관측 정규화 통계는 반복 시작 때 값으로 고정되고, 난수는 워커마다 따로다. 처음부터 150회 학습한 보상 곡선은 시드 2개에서 기존 방식과 같았다. 3,000회 전체 학습도 기존 방식의 학습과 500회 구간 평균 총점이 2,500회까지 1% 안, 마지막 500회는 3% 차이였고, 굴려 본 정책도 같은 수준이다(0.4 m/s 명령에 0.21 대 0.23 m/s). PPO와 순방향 정책 전용이다.
 - `--env.sim.nccdmax 8`은 볼록 충돌 계산용 작업 공간을 환경당 35쌍분에서 8쌍분으로 줄인다. 속도는 같고 학습 메모리가 한 프로세스 8.1 → 4.1 GB, 워커 3개 12.2 → 8.5 GB로 준다.
 - 스텝을 더 줄일 후보 둘은 측정만 하고 적용하지 않았다(`tools/worker_toggles.py`). 물리 스텝마다 그래프로 덧붙인 작은 launch는 한 프로세스에서는 잴 수 없을 만큼 싸고 워커 3개에서는 개당 약 4 µs라서, 솔버 커널을 합쳐도 2~4%가 한도다. 과제의 구동기 모델(PyTorch, CPU)은 워커 스텝 약 60 ms 가운데 6 ms다.
 - 작업 중 찾은 Apple GPU 컴파일러 결함 4건은 Apple에 신고했다(FB25816588, FB25816598, FB25816609, FB25816621).
