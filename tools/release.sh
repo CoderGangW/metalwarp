@@ -29,6 +29,8 @@ if [ -z "$wheel" ]; then
 fi
 wheel="$(cd "$(dirname "$wheel")" && pwd)/$(basename "$wheel")"
 [ -f "$wheel" ] || { echo "no wheel at $wheel" >&2; exit 1; }
+# A compiler can write the directory of a source into the library, and with it the name of the account.
+! unzip -p "$wheel" | LC_ALL=C grep -a -q -F "$HOME/" || { echo "the wheel holds the path $HOME/" >&2; exit 1; }
 
 # A directory without sources, so that `import warp` finds the wheel.
 work="$(mktemp -d)"
