@@ -9,28 +9,49 @@ Metal device of [a fork of NVIDIA Warp](https://github.com/CoderGangW/warp/tree/
 > developers, or Pollen Robotics. Everything here was run on one machine: a MacBook Pro with an Apple M3 Max
 > (40 GPU cores, 48 GB of memory) on macOS 27.3.
 
-## What needs what
+## Install
 
-| To run | You need |
+On an Apple Silicon Mac, a wheel of the fork takes the place of the `warp-lang` package. Nothing is built,
+and Xcode is not needed:
+
+```sh
+pip install "https://github.com/CoderGangW/metalwarp/releases/download/v0.1.0/warp_lang-1.21.0.dev0%2Bmetal.1-py3-none-macosx_11_0_arm64.whl"
+```
+
+| To run | Install |
 | --- | --- |
-| Warp kernels on `device="metal"` | the Warp fork alone |
-| MuJoCo Warp steps (`mjw.step`) | the Warp fork and an unmodified MuJoCo Warp |
-| mjlab tasks, such as velocity tracking with the Unitree G1 | also `tools/mjlab_metal.patch` |
-| Training [MicroDuck](https://github.com/pollen-robotics/microduck_rl) | also the two patches for the releases that it pins |
+| Warp kernels on `device="metal"` | the wheel |
+| MuJoCo Warp steps (`mjw.step`) | the wheel and `mujoco-warp`, which needs no change |
+| mjlab tasks, such as velocity tracking with the Unitree G1 | the wheel and `"mjlab @ git+https://github.com/CoderGangW/mjlab@metal"` |
+| Training [MicroDuck](https://github.com/pollen-robotics/microduck_rl) | `./setup.sh` in a clone of this repository, see below |
+
+The wheel is the whole fork under the name of the stock package, as version `1.21.0.dev0+metal.1`. Packages
+that depend on `warp-lang` use it as they are, and an environment holds one Warp: installing `warp-lang`
+from PyPI again puts the stock package back. The [releases](https://github.com/CoderGangW/metalwarp/releases)
+say what was checked before each wheel, and which tests of MuJoCo Warp fail on Metal.
 
 The fork's [design document](https://github.com/CoderGangW/warp/blob/codergangw/metal-backend/design/metal-backend.md)
 describes the backend, lists what it does not support, and says how each number below was measured.
 
-## Setup
+## Setup for MicroDuck
 
-You need an Apple Silicon Mac, the Xcode Command Line Tools, `git`, and [uv](https://docs.astral.sh/uv/).
+You need an Apple Silicon Mac, `git`, and [uv](https://docs.astral.sh/uv/).
 
 ```sh
 git clone https://github.com/CoderGangW/metalwarp && cd metalwarp
 ./setup.sh
 ```
 
-`setup.sh` puts these next to itself, which is where the launchers in `tools/` look for them:
+`setup.sh` clones microduck_rl at commit `96a6d9b` next to itself and installs the packages that it locks,
+PyTorch among them. Three of them it replaces: Warp with the wheel, and mjlab 1.3.0 and MuJoCo Warp 3.8.1
+with the branches `metal-1.3.0` of [a fork of mjlab](https://github.com/CoderGangW/mjlab) and `metal-3.8.1`
+of [a fork of MuJoCo Warp](https://github.com/CoderGangW/mujoco_warp). The patch files in `tools/` are the
+differences of those branches from the releases.
+
+### From source
+
+`./setup.sh --source` also needs the Xcode Command Line Tools. It puts these next to itself and builds the
+native library of Warp, which downloads Warp's LLVM libraries the first time:
 
 | Directory | Source | Patch |
 | --- | --- | --- |
@@ -42,9 +63,8 @@ git clone https://github.com/CoderGangW/metalwarp && cd metalwarp
 | `mujoco_warp_v3.8.1` | MuJoCo Warp 3.8.1, which microduck_rl locks | `tools/mujoco_warp_v3.8.1_warp121.patch` |
 | `microduck_rl` | microduck_rl at commit `96a6d9b` | |
 
-It then builds the native library of Warp, which downloads Warp's LLVM libraries the first time, and
-installs the packages that microduck_rl locks, PyTorch among them. If you only want Warp kernels or
-MuJoCo Warp, clone the fork and run `uv run build_lib.py` in it instead.
+`tools/microduck.sh` runs these sources when they are there and the installed packages otherwise. The
+other launchers, `tools/mjlab.sh`, `tools/step.sh`, `tools/replay.sh`, and `tools/release.sh`, need them.
 
 ## Running
 
@@ -65,12 +85,13 @@ wp.launch(scale, dim=x.shape, inputs=[x, 2.0], device="metal")
 print(x.numpy()[:4])
 ```
 
-Run a script of your own with `uv run --project warp python <script>`, and keep it out of the top folder:
-next to the `warp` checkout, `import warp` finds that folder instead of the package inside it.
+With the sources, run a script of your own with `uv run --project warp python <script>`, and keep it out
+of the top folder: next to the `warp` checkout, `import warp` finds that folder instead of the package
+inside it.
 
-MuJoCo Warp needs no change. `tools/step.sh` steps a model on the CPU and on Metal and compares the
-trajectories, and `tools/mjwarp_metal_step.py` shows all there is to it: `put_model()`, `put_data()`, and
-`step()` inside `wp.ScopedDevice("metal")`.
+MuJoCo Warp needs no change: `put_model()`, `put_data()`, and `step()` inside `wp.ScopedDevice("metal")`,
+as `tools/mjwarp_metal_step.py` shows. With the sources, `tools/step.sh` steps a model on the CPU and on
+Metal and compares the trajectories:
 
 ```sh
 tools/step.sh                                                  # humanoid, 4 worlds, CPU against Metal
@@ -78,7 +99,8 @@ tools/step.sh "$PWD/mujoco_warp/benchmarks/humanoid/humanoid.xml" --nworld 4096 
 ```
 
 mjlab, with the Unitree G1 velocity task. The first command steps the task on both devices and prints how
-far the observations are apart and the time of a step:
+far the observations are apart and the time of a step. With the packages installed instead of the sources,
+leave `tools/mjlab.sh` out:
 
 ```sh
 tools/mjlab.sh python ../tools/mjlab_metal_env.py Mjlab-Velocity-Flat-Unitree-G1 --num-envs 64
@@ -191,6 +213,14 @@ The GPU pays off with many environments. With a few the CPU is faster: one Unitr
 - No `float64`, BVH, meshes, hash grids, volumes, or textures. Ray-cast sensors run on the CPU.
 - MuJoCo Warp models with up to 48 degrees of freedom.
 - `wp.printf()` prints nothing in a kernel on Metal.
+- Of MuJoCo Warp's features, these raise an error on Metal: heightfield, SDF, and flex collisions, islands
+  and sleeping, elliptic friction cones with the sparse solver, and rendering.
+- Of the tests of MuJoCo Warp 4.0.1, the first 6 of 32 modules have run with Metal as the default device.
+  Of their 530 tests, 439 pass, 63 fail on the CPU as well, and 28 fail on Metal only, among them five of
+  the convex collisions: a capsule against a mesh finds one contact where two are expected.
+- A kernel that keeps the GPU busy stalls the whole machine. The seventh of those modules,
+  `derivative_test`, did so until macOS restarted the Mac, and the remaining modules have not been run.
+  Save your work before you run kernels on Metal that have not run there before.
 - The backend works around defects of the Apple GPU compiler that were found on this machine, and that
   were reported to Apple as FB25816588, FB25816598, FB25816609, and FB25816621. Other chips and versions
   of macOS are untested.
@@ -244,6 +274,9 @@ The design document has the full list, each with the error that it raises.
 | `worker_toggles.py` | What a change costs in a step of worker processes, measured inside one run by turning it on and off: the actuator model computed twice, small launches that follow every physics step, a wait before the actuator model, turns at the GPU, and the recomputed constants as a graph |
 | `worker_bursts.py` | Bursts of steps as a training iteration collects them, with workers that start every step together and with workers that each take a burst on their own, alternating inside one run |
 | `split_check.py` | Step a small environment that worker processes share, and check that actions, episode lengths, time-outs, logs, and the step counter reach the rows and workers that they are for, and that the steps that the trainer stores when the workers choose the actions are theirs, with the log-probabilities of the actor that the trainer has |
+| `release.sh` | Build a wheel of the fork and check it in a new environment: the fork's Metal tests as the wheel ships them, and the two checks below |
+| `mjwarp_metal_gate.py` | MuJoCo Warp models of 20 to 48 degrees of freedom on Metal against the CPU and against MuJoCo itself, and a model of 81 that must raise an error. It fails when one is off |
+| `mjwarp_metal_tests.py` | Every test of MuJoCo Warp with Metal as the default device, and those that fail there once more on the CPU |
 | `chol_lab.py`, `chol_bench.py`, `msl_lab.py` | Metal kernels written by hand, apart from Warp, to time factorizations and to study the GPU compiler |
 
 Each file starts with what it does and how to call it.
@@ -258,8 +291,8 @@ mjlab Developers) and of MuJoCo Warp (Copyright 2025 The Newton Developers), bot
 NVIDIA Warp에 실험적으로 붙인 Apple Metal 백엔드([포크](https://github.com/CoderGangW/warp/tree/codergangw/metal-backend))로
 MuJoCo Warp와 mjlab을 Apple Silicon GPU에서 돌리기 위한 패치와 스크립트 모음이다. 비공식이고, 기기 한 대(M3 Max, macOS 27.3)에서만 확인했다.
 
-- Warp 커널과 MuJoCo Warp 스텝은 포크만 빌드하면 돌아간다.
-- mjlab 과제(Unitree G1 등)와 MicroDuck 학습은 이 저장소의 패치가 더 필요하다. `./setup.sh`가 소스를 정해진 커밋으로 받아 패치를 적용하고 빌드한다.
+- Warp 커널과 MuJoCo Warp 스텝은 release의 wheel 하나면 돌아간다(위 "Install" 절의 `pip install` 한 줄). 빌드도 Xcode도 필요 없다. wheel은 포크 전체가 `warp-lang` 이름으로 설치되는 것이라, 환경의 stock Warp를 대신한다.
+- mjlab 과제(Unitree G1 등)는 wheel과 패치된 mjlab 브랜치(`CoderGangW/mjlab@metal`)를 설치하면 된다. MicroDuck 학습은 `./setup.sh`가 microduck_rl을 받아 wheel과 패치된 mjlab·MuJoCo Warp 브랜치로 바꿔 설치한다. 소스를 받아 직접 빌드하려면 `./setup.sh --source`.
 - 실행 명령은 위 "Running" 절 그대로다. 학습 로그는 로컬에만 남도록 TensorBoard를 쓰고 wandb를 끈다.
 - 4,096환경 기준 초당 환경 스텝은 MicroDuck 45,200~56,700(CPU 2,670), Unitree G1 55,200~60,400(CPU 약 1,600)이다. 환경이 수십 개 아래면 CPU가 더 빠르다.
 - MicroDuck PPO 학습은 벽시계 기준으로, 환경을 나눠 맡은 워커 프로세스 3개가 행동까지 직접 고르면(`MJLAB_ENV_WORKERS=3 MJLAB_WORKERS_ACT=1`) 초당 56,600~57,800 스텝(반복 1회 1.7초), 워커 3개가 스텝마다 트레이너를 기다리면 47,600~50,000 스텝(2.0초), 한 프로세스로는 38,600~42,700 스텝(2.3~2.5초)이다. 3,000회 학습은 워커가 행동을 고르는 방식으로 1시간 30분이 걸린다(워커와 기록 구간 수정 전에는 2시간 51분). 두 번 모두 서고 걷고 도는 정책을 얻었다. 다만 명령한 속도의 절반 남짓으로 걷는다.
