@@ -5,10 +5,14 @@ trainer's own logging, so this also prints the rate by the clock. The first thre
 of the medians: they compile kernels and save a checkpoint. With MJLAB_ENV_WORKERS the step of the
 environment is that of the worker processes together (SplitVecEnv.step).
 
-Usage: tools/microduck.sh python ../tools/ppo_times.py [--gpu-log] [--check] <arguments of train>
---gpu-log  the logger averages what the environment logs on the device of the policy, as it did before the
-           patch to mjlab 1.3.0 had it average on the device of the environment
---check    compare every value that the logger writes with its mean taken on the device of the policy
+Usage: tools/microduck.sh python ../tools/ppo_times.py [--gpu-log] [--check] [--alternate] <arguments of train>
+--gpu-log    the logger averages what the environment logs on the device of the policy, as it did before the
+             patch to mjlab 1.3.0 had it average on the device of the environment
+--check      compare every value that the logger writes with its mean taken on the device of the policy
+--alternate  with MJLAB_WORKERS_ACT=1, the workers choose the actions in every other iteration and the trainer
+             in the others, and what the workers gain is taken inside the run: the time of an iteration of
+             theirs minus the mean of the two around it. Two runs differ by more than that on a machine that
+             does anything else
 """
 
 import collections
@@ -26,6 +30,7 @@ from mjlab.rl.split_env import SplitVecEnv
 spent = collections.defaultdict(float)  # seconds in each timed call since the last log
 rows = []  # the times of every iteration
 checked = {"values": 0, "largest difference": 0.0}
+arms = []  # with --alternate, who chose the actions of every iteration
 
 
 def timed(owner, name):
@@ -62,7 +67,9 @@ def log_checked():
         assert str(self.device) != str(device), "the logger and the policy share a device, so there is nothing to compare"
         expected = {}
         for key in self.ep_extras[0]:
-            values = [torch.as_tensor(step[key], dtype=torch.float).reshape(-1).to(device) for step in self.ep_extras if key in step]
+            values = [
+                torch.as_tensor(step[key], dtype=torch.float).reshape(-1).to(device) for step in self.ep_extras if key in step
+            ]
             expected[key if "/" in key else "Episode/" + key] = torch.mean(torch.cat(values)).item()
         written = {}
         add_scalar = self.writer.add_scalar
@@ -108,9 +115,27 @@ def log_recorded():
     Logger.log = log_and_record
 
 
+def in_turns():
+    act_ahead = SplitVecEnv.act_ahead
+
+    def act_ahead_in_turns(self, alg):
+        act_ahead(self, alg)
+        # what the patch has put in the place of the trainer's choice, and that choice
+        workers, trainer = alg.act, PPO.act.__get__(alg)
+
+        def act(obs):
+            if alg.storage.step == 0:
+                arms.append("trainer" if len(arms) % 2 else "workers")
+            return (workers if arms[-1] == "workers" else trainer)(obs)
+
+        alg.act = act
+
+    SplitVecEnv.act_ahead = act_ahead_in_turns
+
+
 def main():
-    gpu_log, check = "--gpu-log" in sys.argv, "--check" in sys.argv
-    sys.argv = [argument for argument in sys.argv if argument not in ("--gpu-log", "--check")]
+    gpu_log, check, alternate = "--gpu-log" in sys.argv, "--check" in sys.argv, "--alternate" in sys.argv
+    sys.argv = [argument for argument in sys.argv if argument not in ("--gpu-log", "--check", "--alternate")]
     if gpu_log:
         log_on_gpu()
     if check:
@@ -127,6 +152,8 @@ def main():
     ):
         timed(owner, name)
     log_recorded()
+    if alternate:
+        in_turns()  # after the clocks, so that the trainer's choice is timed
 
     from mjlab.scripts.train import main as train
 
@@ -144,7 +171,29 @@ def main():
             if check:
                 print(f"  checked {checked}")
             reported = statistics.median(row["reported collection"] + row["reported learning"] for row in kept)
-            print(f"  steps per second by the clock: {steps / statistics.median(row['wall'] for row in kept):,.0f}; by the trainer: {steps / reported:,.0f}")
+            print(
+                f"  steps per second by the clock: {steps / statistics.median(row['wall'] for row in kept):,.0f}; by the trainer: {steps / reported:,.0f}"
+            )
+            if alternate:
+                assert len(arms) >= len(rows), "the actions were not left to the workers: set MJLAB_WORKERS_ACT=1"
+                for arm in ("workers", "trainer"):
+                    own = [row for index, row in enumerate(rows) if index >= 3 and arms[index] == arm]
+                    wall = statistics.median(row["wall"] for row in own)
+                    print(
+                        f"  the {arm} choose{'s' * (arm == 'trainer')}: {wall:.3f} s an iteration, {steps / wall:,.0f} steps per second by the clock; collection "
+                        f"{statistics.median(row['reported collection'] for row in own):.3f} s, learning "
+                        f"{statistics.median(row['reported learning'] for row in own):.3f} s ({len(own)} iterations)"
+                    )
+                gains = [
+                    rows[index]["wall"] - (rows[index - 1]["wall"] + rows[index + 1]["wall"]) / 2
+                    for index in range(4, len(rows) - 1)
+                    if arms[index] == "workers"
+                ]
+                error = statistics.stdev(gains) / len(gains) ** 0.5
+                print(
+                    f"  the workers against the trainer: {statistics.fmean(gains):+.3f} +- {error:.3f} s an iteration, median "
+                    f"{statistics.median(gains):+.3f} s ({len(gains)} iterations, each against the two around it)"
+                )
 
 
 # The worker processes of MJLAB_ENV_WORKERS import this file again, and must not train.

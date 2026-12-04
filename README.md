@@ -94,12 +94,18 @@ for 8 pairs of geoms in each environment where the default is the 35 contacts of
 broadphase finds fewer than 3 pairs in an environment, and that memory was 4 of the 8 GB of a training
 run. A simulation that needs more of either prints a warning. `MJLAB_ENV_WORKERS=3` has three processes
 step a third of the environments each, which trains about 1.2 times as fast and takes 4 GB more memory.
-Leave it out to step them in the process of the trainer, as `--video` needs:
+`MJLAB_WORKERS_ACT=1` also has each of them choose the actions of its environments, with a copy of the
+policy on the CPU, and take the 24 steps of an iteration without waiting for the trainer or for the other
+workers, which is another 1.13 to 1.19 times as fast. The policy then sees the observations of an iteration
+normalized with the statistics from its start, where the trainer updates them after every step, and each
+worker draws its own random numbers. It is for PPO with a feed-forward policy, and it was compared with the
+trainer's choice over the first 150 iterations of training, not over a whole run. Leave both out to step
+the environments in the process of the trainer, as `--video` needs:
 
 ```sh
 tools/microduck.sh python ../tools/mjlab_metal_env.py Mjlab-Velocity-Flat-MicroDuck --num-envs 64 --sim njmax=128
 
-MJLAB_ENV_WORKERS=3 MJLAB_RL_DEVICE=mps WANDB_MODE=disabled tools/microduck.sh train \
+MJLAB_ENV_WORKERS=3 MJLAB_WORKERS_ACT=1 MJLAB_RL_DEVICE=mps WANDB_MODE=disabled tools/microduck.sh train \
     Mjlab-Velocity-Flat-MicroDuck --env.scene.num-envs 4096 --env.sim.njmax 128 \
     --env.sim.nccdmax 8 --env.sim.warp-device metal --agent.logger tensorboard --gpu-ids None
 
@@ -130,13 +136,24 @@ More environments step at a higher rate, because about 30 ms of a step do not de
 two runs each, one after the other, the MicroDuck task made 56,900 to 57,600 steps per second with 4,096
 environments, 74,000 to 74,400 with 8,192, and 85,800 to 86,800 with 16,384.
 
-PPO training of the MicroDuck task makes 48,800 to 49,900 steps per second by the clock with three worker
-processes, 2.0 s for an iteration of 24 steps, and 38,600 to 42,700 in one process, 2.3 to 2.5 s. That is
-from four pairs of runs, one after the other, of 30 iterations that resume a trained policy: the workers
-were 1.14 to 1.29 times as fast. Two workers were 1.09 times as fast in one such pair, and four 1.14 times.
-Training from scratch runs at the same rates, and with two seeds each the mean reward of iterations 100 to
-150 was 78.9 and 81.1 with workers and 80.8 and 80.5 without. The trainer takes 4.1 GB of memory in one
-process and 8.5 GB with three workers. Without `--env.sim.nccdmax 8` it takes 8.1 GB and 12.2 GB, at the
+PPO training of the MicroDuck task makes 56,600 to 57,800 steps per second by the clock with three worker
+processes that choose the actions, 1.7 s for an iteration of 24 steps, 47,600 to 50,000 with three workers
+that wait for the trainer in every step, 2.0 s, and 38,600 to 42,700 in one process, 2.3 to 2.5 s.
+
+Workers against one process is from four pairs of runs, one after the other, of 30 iterations that resume
+a trained policy: the workers were 1.14 to 1.29 times as fast. Two workers were 1.09 times as fast in one
+such pair, and four 1.14 times. Training from scratch runs at the same rates, and with two seeds each the
+mean reward of iterations 100 to 150 was 78.9 and 81.1 with workers and 80.8 and 80.5 without.
+
+Workers that choose the actions were timed inside single runs, because two runs differ by more than the
+option gains when the machine does anything else. In two runs of 84 iterations that resume a trained
+policy, the workers chose the actions of every other iteration, and such an iteration took 0.22 and 0.25 s
+less than the two around it: 1.72 to 1.74 s against 1.97 s, 1.13 to 1.14 times as fast. In runs of 150
+iterations from scratch with two seeds, an iteration took 1.70 and 1.73 s with the workers choosing and
+1.98 and 2.06 s with the trainer, 1.16 to 1.19 times as fast, and the mean reward of iterations 100 to 150
+was 80.0 and 80.5 against 80.1 and 78.1.
+
+The trainer takes 4.1 GB of memory in one process and 8.5 GB with three workers, whoever chooses. Without `--env.sim.nccdmax 8` it takes 8.1 GB and 12.2 GB, at the
 same speed: three pairs of runs with workers differed by 2% at most, in either direction. The rate that
 the trainer prints leaves out the time of its own logging; `tools/ppo_times.py` prints both.
 
@@ -191,6 +208,12 @@ The design document has the full list, each with the error that it raises.
   simulation and a seed of its own, and the trainer sees one environment (`mjlab/rl/split_env.py`). About
   30 ms of the 70 ms of a step do not depend on the number of environments, and mjlab computes
   observations, rewards, and resets with PyTorch on the CPU: the workers do both side by side.
+  With `MJLAB_WORKERS_ACT=1` the workers also choose the actions. The trainer shares a copy of the actor
+  with them, which it brings up to date when an iteration begins, and each worker takes the steps of the
+  iteration alone and writes them into shared memory. The loop of rsl_rl is unchanged: the function with
+  which PPO chooses actions hands out those of the workers and computes the values, and the step of the
+  environment returns the steps that the workers have finished. The option raises an error for other
+  algorithms, for random network distillation, and for recurrent policies.
 - `mujoco_warp_v3.8.1_warp121.patch`, for MuJoCo Warp 3.8.1: one line that Warp 1.21 needs, and
   `set_const_0()` with the inverse inertia in a few launches where the release runs a few hundred. The
   MicroDuck task calls it in nearly every step of a training run.
@@ -208,9 +231,10 @@ The design document has the full list, each with the error that it raises.
 | `mjlab_metal_profile.py`, `mjlab_step_cprofile.py`, `mjlab_solver_stats.py`, `coop_report.py`, `replay_bench.py` | Where a step spends its time, on the GPU and in Python, and how full its arrays get |
 | `mjlab_metal_memory.py` | Where the memory of the device goes: the arrays of the simulation, the temporary arrays that each graph keeps, and the footprint of the process |
 | `ab8.sh` to `ab11.sh`, `stage7_ops.py` | Paired runs with one stage of the backend turned off, which is how the stages were timed. `ab10.sh` reads an older commit of the fork, so it needs `git -C warp fetch --unshallow` first |
-| `ppo_times.py`, `ab12.sh`, `ab13.sh`, `ab14.sh` | Where a training iteration spends its time, by the clock, and paired runs: with the trainer's logger on the GPU as before, with and without worker processes, and with and without `nccdmax` |
+| `ppo_times.py`, `ab12.sh`, `ab13.sh`, `ab14.sh`, `ab16.sh` | Where a training iteration spends its time, by the clock, and paired runs: with the trainer's logger on the GPU as before, with and without worker processes, with and without `nccdmax`, and with the workers or the trainer choosing the actions. With `--alternate`, `ppo_times.py` has those two take turns from iteration to iteration inside one run |
 | `worker_toggles.py` | What a change costs in a step of worker processes, measured inside one run by turning it on and off: the actuator model computed twice, small launches that follow every physics step, a wait before the actuator model, turns at the GPU, and the recomputed constants as a graph |
-| `split_check.py` | Step a small environment that worker processes share, and check that actions, episode lengths, time-outs, logs, and the step counter reach the rows and workers that they are for |
+| `worker_bursts.py` | Bursts of steps as a training iteration collects them, with workers that start every step together and with workers that each take a burst on their own, alternating inside one run |
+| `split_check.py` | Step a small environment that worker processes share, and check that actions, episode lengths, time-outs, logs, and the step counter reach the rows and workers that they are for, and that the steps that the trainer stores when the workers choose the actions are theirs, with the log-probabilities of the actor that the trainer has |
 | `chol_lab.py`, `chol_bench.py`, `msl_lab.py` | Metal kernels written by hand, apart from Warp, to time factorizations and to study the GPU compiler |
 
 Each file starts with what it does and how to call it.
@@ -229,7 +253,8 @@ MuJoCo Warp와 mjlab을 Apple Silicon GPU에서 돌리기 위한 패치와 스�
 - mjlab 과제(Unitree G1 등)와 MicroDuck 학습은 이 저장소의 패치가 더 필요하다. `./setup.sh`가 소스를 정해진 커밋으로 받아 패치를 적용하고 빌드한다.
 - 실행 명령은 위 "Running" 절 그대로다. 학습 로그는 로컬에만 남도록 TensorBoard를 쓰고 wandb를 끈다.
 - 4,096환경 기준 초당 환경 스텝은 MicroDuck 45,200~56,700(CPU 2,670), Unitree G1 55,200~60,400(CPU 약 1,600)이다. 환경이 수십 개 아래면 CPU가 더 빠르다.
-- MicroDuck PPO 학습은 환경을 워커 프로세스 3개로 나눠 돌리면(`MJLAB_ENV_WORKERS=3`) 벽시계 기준 초당 48,800~49,900 스텝(반복 1회 2.0초), 한 프로세스로는 38,600~42,700 스텝(2.3~2.5초)이다. 3,000회 학습을 처음부터 끝까지 돌려 서고 걷고 도는 정책을 얻었다(기록 구간을 고치기 전이라 2시간 51분). 다만 명령한 속도의 절반 남짓으로 걷는다.
+- MicroDuck PPO 학습은 벽시계 기준으로, 환경을 나눠 맡은 워커 프로세스 3개가 행동까지 직접 고르면(`MJLAB_ENV_WORKERS=3 MJLAB_WORKERS_ACT=1`) 초당 56,600~57,800 스텝(반복 1회 1.7초), 워커 3개가 스텝마다 트레이너를 기다리면 47,600~50,000 스텝(2.0초), 한 프로세스로는 38,600~42,700 스텝(2.3~2.5초)이다. 3,000회 학습을 처음부터 끝까지 돌려 서고 걷고 도는 정책을 얻었다(기록 구간을 고치기 전이라 2시간 51분). 다만 명령한 속도의 절반 남짓으로 걷는다.
+- `MJLAB_WORKERS_ACT=1`에서는 워커가 CPU에 둔 정책 사본으로 한 반복의 24스텝을 서로 기다리지 않고 진행한다. 그 반복 동안 관측 정규화 통계는 반복 시작 때 값으로 고정되고, 난수는 워커마다 따로다. 처음부터 150회 학습한 보상 곡선은 시드 2개에서 기존 방식과 같았고, 3,000회 전체 학습은 이 방식으로 돌려 보지 않았다. PPO와 순방향 정책 전용이다.
 - `--env.sim.nccdmax 8`은 볼록 충돌 계산용 작업 공간을 환경당 35쌍분에서 8쌍분으로 줄인다. 속도는 같고 학습 메모리가 한 프로세스 8.1 → 4.1 GB, 워커 3개 12.2 → 8.5 GB로 준다.
 - 스텝을 더 줄일 후보 둘은 측정만 하고 적용하지 않았다(`tools/worker_toggles.py`). 물리 스텝마다 그래프로 덧붙인 작은 launch는 한 프로세스에서는 잴 수 없을 만큼 싸고 워커 3개에서는 개당 약 4 µs라서, 솔버 커널을 합쳐도 2~4%가 한도다. 과제의 구동기 모델(PyTorch, CPU)은 워커 스텝 약 60 ms 가운데 6 ms다.
 - 작업 중 찾은 Apple GPU 컴파일러 결함 4건은 Apple에 신고했다(FB25816588, FB25816598, FB25816609, FB25816621).

@@ -25,7 +25,7 @@ apply_patch() {
   git -C "$1" apply --reverse --check "$root/tools/$2" 2>/dev/null && return
   git -C "$1" apply "$root/tools/$2" && return
   echo "$1 has changes that tools/$2 does not apply to, such as an older version of that patch." >&2
-  echo "Discard them with 'git -C $1 checkout .' and run this again." >&2
+  echo "Set them aside with 'git -C $1 stash --include-untracked' and run this again." >&2
   exit 1
 }
 

@@ -1,9 +1,9 @@
 diff --git a/src/mjlab/rl/split_env.py b/src/mjlab/rl/split_env.py
 new file mode 100644
-index 0000000..1f4d3ae
+index 0000000..33e959f
 --- /dev/null
 +++ b/src/mjlab/rl/split_env.py
-@@ -0,0 +1,298 @@
+@@ -0,0 +1,424 @@
 +"""A vectorized environment whose environments are stepped by worker processes."""
 +
 +import contextlib
@@ -18,6 +18,7 @@ index 0000000..1f4d3ae
 +
 +import cloudpickle
 +import torch
++from rsl_rl.algorithms import PPO
 +from rsl_rl.env import VecEnv
 +from tensordict import TensorDict
 +
@@ -59,7 +60,7 @@ index 0000000..1f4d3ae
 +  }
 +
 +
-+def _put_obs(shared: dict[Any, torch.Tensor], rows: slice, obs: TensorDict) -> None:
++def _put_obs(shared: dict[Any, torch.Tensor], rows: Any, obs: TensorDict) -> None:
 +  for key, tensor in shared.items():
 +    tensor[rows] = obs[key]
 +
@@ -87,6 +88,7 @@ index 0000000..1f4d3ae
 +      ManagerBasedRlEnv(cfg=pickle.loads(cfg), device=device), clip_actions
 +    )
 +    base = env.unwrapped
++    obs = actor = ahead = None
 +    # The wrapper has reset every environment.
 +    pipe.send((_log_values(base.extras["log"]), env.num_envs))
 +    while True:
@@ -101,7 +103,31 @@ index 0000000..1f4d3ae
 +          shared["time_outs"][rows] = extras["time_outs"]
 +        reply = (_log_values(extras["log"]), int(dones.sum()))
 +      elif command == "observe":
-+        _put_obs(shared["obs"], rows, env.get_observations())
++        obs = env.get_observations()
++        _put_obs(shared["obs"], rows, obs)
++      elif command == "ahead":
++        actor, ahead = value
++      elif command == "collect":
++        # The steps of an iteration, with the actions of the actor as the trainer
++        # has left it and from the observations of the last step, not computed anew.
++        for step in range(len(ahead["rewards"])):
++          with torch.no_grad():
++            actions = actor(obs, stochastic_output=True)
++            ahead["actions"][step, rows] = actions
++            ahead["log_prob"][step, rows] = actor.get_output_log_prob(actions)
++            params = actor.output_distribution_params
++            for tensor, param in zip(ahead["params"], params, strict=True):
++              tensor[step, rows] = param
++          # The trainer reads the actions of a step when it has the reply to the
++          # step before, so that reply leaves once they are written.
++          pipe.send(reply)
++          obs, rewards, dones, extras = env.step(actions)
++          _put_obs(ahead["obs"], (step, rows), obs)
++          ahead["rewards"][step, rows] = rewards
++          ahead["dones"][step, rows] = dones
++          if "time_outs" in extras:
++            ahead["time_outs"][step, rows] = extras["time_outs"]
++          reply = (_log_values(extras["log"]), int(dones.sum()))
 +      elif command == "get_episode_length":
 +        shared["episode_length"][rows] = env.episode_length_buf
 +      elif command == "set_episode_length":
@@ -237,6 +263,10 @@ index 0000000..1f4d3ae
 +      first += share
 +    print(f"[INFO] {workers} worker processes step the {self.num_envs} environments.")
 +    self._log = merge_logs([self._receive(pipe) for pipe in self._pipes], {})
++    # With act_ahead(): what the workers write of the steps of an iteration, and
++    # the step that step() returns next while they take them.
++    self._ahead: dict[str, Any] = {}
++    self._replay: int | None = None
 +
 +  @property
 +  def unwrapped(self) -> Any:
@@ -254,22 +284,113 @@ index 0000000..1f4d3ae
 +
 +  def get_observations(self) -> TensorDict:
 +    self.call("observe")
-+    return self._observations()
++    return self._observations(self._shared["obs"])
 +
 +  def step(
 +    self, actions: torch.Tensor
 +  ) -> tuple[TensorDict, torch.Tensor, torch.Tensor, dict]:
-+    self._shared["actions"].copy_(actions)
-+    self._log = merge_logs(self.call("step"), self._log)
++    if self._replay is None:
++      self._shared["actions"].copy_(actions)
++      source, replies = self._shared, self.call("step")
++    else:
++      # The workers took this step with actions of their own (see act_ahead).
++      step = self._replay
++      replies = [self._receive(pipe) for pipe in self._pipes]
++      source = {
++        key: self._ahead[key][step] for key in ("rewards", "dones", "time_outs")
++      }
++      source["obs"] = {key: value[step] for key, value in self._ahead["obs"].items()}
++      self._replay = step + 1 if step + 1 < len(self._ahead["rewards"]) else None
++    self._log = merge_logs(replies, self._log)
 +    extras: dict[str, Any] = {"log": self._log}
 +    if not self.cfg.is_finite_horizon:
-+      extras["time_outs"] = self._shared["time_outs"].clone()
++      extras["time_outs"] = source["time_outs"].clone()
 +    return (
-+      self._observations(),
-+      self._shared["rewards"].clone(),
-+      self._shared["dones"].clone(),
++      self._observations(source["obs"]),
++      source["rewards"].clone(),
++      source["dones"].clone(),
 +      extras,
 +    )
++
++  def act_ahead(self, alg: PPO) -> None:
++    """Have the workers choose the actions and take the steps of an iteration alone.
++
++    When the trainer chooses the actions, every worker waits for it before a step and
++    it waits for every worker after, so the workers all use the GPU at one time and
++    the CPU at another. Here each worker takes the steps of an iteration at its own
++    pace, with a copy of the actor that the trainer brings up to date before the first.
++    The loop of the trainer runs behind them as it is: where it would choose actions,
++    it is handed those of the workers with their log-probabilities, and step() returns
++    the steps that all workers have taken.
++
++    Two things differ from actions that the trainer chooses. The actor normalizes the
++    observations of an iteration with the statistics from its start, where the trainer
++    updates them after every step, and each worker draws random numbers of its own.
++    """
++    if not isinstance(alg, PPO) or alg.rnd:
++      raise ValueError("Workers choose actions only for PPO without RND.")
++    if alg.actor.is_recurrent or alg.critic.is_recurrent:
++      raise ValueError("Workers choose no actions for recurrent models.")
++    steps = alg.storage.num_transitions_per_env
++    # Before its first update the actor holds no graph, and can be copied. The workers
++    # read the copy from memory that the trainer writes while none of them acts.
++    actor = copy.deepcopy(alg.actor).to("cpu").share_memory()
++    row = TensorDict(
++      {key: tensor[:1].clone() for key, tensor in self._shared["obs"].items()},
++      batch_size=[1],
++    )
++    with torch.no_grad():
++      actor(row, stochastic_output=True)
++      params = actor.output_distribution_params
++
++    def shared(*shape: int, dtype: torch.dtype = torch.float) -> torch.Tensor:
++      return torch.zeros(steps, self.num_envs, *shape, dtype=dtype).share_memory_()
++
++    ahead = self._ahead = {
++      "obs": {
++        key: shared(*tensor.shape[1:], dtype=tensor.dtype)
++        for key, tensor in self._shared["obs"].items()
++      },
++      "actions": shared(self.num_actions),
++      "log_prob": shared(),
++      "params": [shared(*param.shape[1:]) for param in params],
++      "rewards": shared(),
++      "dones": shared(dtype=torch.long),
++      "time_outs": shared(dtype=torch.bool),
++    }
++    self.call("ahead", (actor, ahead))
++    act = alg.act
++
++    def act_or_hand_out(obs: TensorDict) -> torch.Tensor:
++      if alg.storage.step == 0:
++        # A new actor has no statistics for the observations yet, and gathers them
++        # step by step. The workers would act on the observations as they are for
++        # all of that iteration, so its actions are the trainer's.
++        count = getattr(alg.actor.obs_normalizer, "count", None)
++        if count is None or int(count) > 0:
++          actor.load_state_dict(alg.actor.state_dict())
++          self.call("collect")
++          self._replay = 0
++      if self._replay is None:
++        return act(obs)
++      step, transition = self._replay, alg.transition
++      if step != alg.storage.step:
++        raise RuntimeError(
++          f"The trainer has stored {alg.storage.step} steps of the {step} that the "
++          "environment has handed out."
++        )
++      # As PPO.act(), with what the worker chose and computed in place of a sample.
++      transition.actions = ahead["actions"][step].to(alg.device)
++      transition.values = alg.critic(obs).detach()
++      transition.actions_log_prob = ahead["log_prob"][step].to(alg.device)
++      transition.distribution_params = tuple(
++        param[step].to(alg.device) for param in ahead["params"]
++      )
++      transition.observations = obs
++      return ahead["actions"][step]
++
++    alg.act = act_or_hand_out  # pyright: ignore[reportAttributeAccessIssue]
++    print("[INFO] The workers choose the actions and take the steps of an iteration.")
 +
 +  def close(self) -> None:
 +    for pipe in self._pipes:
@@ -281,6 +402,11 @@ index 0000000..1f4d3ae
 +
 +  def call(self, command: str, value: Any = None) -> list[Any]:
 +    """Send a command to every worker and wait for all of their replies."""
++    if self._replay is not None:
++      raise RuntimeError(
++        f"The workers are taking the steps of an iteration, of which the trainer has "
++        f"taken {self._replay}: they answer '{command}' after the last."
++      )
 +    for pipe in self._pipes:
 +      pipe.send((command, value))
 +    return [self._receive(pipe) for pipe in self._pipes]
@@ -295,15 +421,15 @@ index 0000000..1f4d3ae
 +      raise reply
 +    return reply
 +
-+  def _observations(self) -> TensorDict:
++  def _observations(self, shared: dict[Any, torch.Tensor]) -> TensorDict:
 +    # Copies: the workers write the next step into the shared tensors while the
 +    # trainer still holds what this step returned.
 +    return TensorDict(
-+      {key: tensor.clone() for key, tensor in self._shared["obs"].items()},
++      {key: tensor.clone() for key, tensor in shared.items()},
 +      batch_size=[self.num_envs],
 +    )
 diff --git a/src/mjlab/scripts/train.py b/src/mjlab/scripts/train.py
-index 043d159..e8428bb 100644
+index 043d159..11cfa79 100644
 --- a/src/mjlab/scripts/train.py
 +++ b/src/mjlab/scripts/train.py
 @@ -12,6 +12,7 @@ import tyro
@@ -348,7 +474,7 @@ index 043d159..e8428bb 100644
  
    agent_cfg = asdict(cfg.agent)
    env_cfg = asdict(cfg.env)
-@@ -162,7 +175,14 @@ def run_train(task_id: str, cfg: TrainConfig, log_dir: Path) -> None:
+@@ -162,7 +175,20 @@ def run_train(task_id: str, cfg: TrainConfig, log_dir: Path) -> None:
      dump_yaml(log_dir / "params" / "env.yaml", env_cfg)
      dump_yaml(log_dir / "params" / "agent.yaml", agent_cfg)
  
@@ -357,6 +483,12 @@ index 043d159..e8428bb 100644
 +  # "mps".
 +  rl_device = os.environ.get("MJLAB_RL_DEVICE", device)
 +  runner = runner_cls(env, agent_cfg, str(log_dir), rl_device, **runner_kwargs)
++  # With MJLAB_WORKERS_ACT=1 the workers choose the actions and take the steps of an
++  # iteration without waiting for the trainer or for each other (see act_ahead).
++  if os.environ.get("MJLAB_WORKERS_ACT", "0") == "1":
++    if not isinstance(env, SplitVecEnv):
++      raise ValueError("MJLAB_WORKERS_ACT needs MJLAB_ENV_WORKERS above one.")
++    env.act_ahead(runner.alg)
 +  # rsl_rl averages what the environment logs on the device of its logger, one value of
 +  # one step at a time. The values are on the device of the environment, and moving them
 +  # to "mps" takes about a second in every iteration.
@@ -364,7 +496,7 @@ index 043d159..e8428bb 100644
  
    add_wandb_tags(cfg.agent.wandb_tags)
    runner.add_git_repo_to_log(__file__)
-@@ -196,7 +216,10 @@ def launch_training(task_id: str, args: TrainConfig | None = None):
+@@ -196,7 +222,10 @@ def launch_training(task_id: str, args: TrainConfig | None = None):
      os.environ["CUDA_VISIBLE_DEVICES"] = ""
    else:
      os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, selected_gpus))
