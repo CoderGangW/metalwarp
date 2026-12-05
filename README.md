@@ -15,7 +15,7 @@ On an Apple Silicon Mac, a wheel of the fork takes the place of the `warp-lang` 
 and Xcode is not needed:
 
 ```sh
-pip install "https://github.com/CoderGangW/metalwarp/releases/download/v0.2.0/warp_lang-1.21.0.dev0%2Bmetal.2-py3-none-macosx_11_0_arm64.whl"
+pip install "https://github.com/CoderGangW/metalwarp/releases/download/v0.3.0/warp_lang-1.21.0.dev0%2Bmetal.3-py3-none-macosx_11_0_arm64.whl"
 ```
 
 | To run | Install |
@@ -25,7 +25,7 @@ pip install "https://github.com/CoderGangW/metalwarp/releases/download/v0.2.0/wa
 | mjlab tasks, such as velocity tracking with the Unitree G1 | the wheel and `"mjlab @ git+https://github.com/CoderGangW/mjlab@metal"` |
 | Training [MicroDuck](https://github.com/pollen-robotics/microduck_rl) | `./setup.sh` in a clone of this repository, see below |
 
-The wheel is the whole fork under the name of the stock package, as version `1.21.0.dev0+metal.2`. Packages
+The wheel is the whole fork under the name of the stock package, as version `1.21.0.dev0+metal.3`. Packages
 that depend on `warp-lang` use it as they are, and an environment holds one Warp: installing `warp-lang`
 from PyPI again puts the stock package back. The [releases](https://github.com/CoderGangW/metalwarp/releases)
 say what was checked before each wheel, and which tests of MuJoCo Warp fail on Metal.
@@ -214,16 +214,19 @@ The GPU pays off with many environments. With a few the CPU is faster: one Unitr
 - MuJoCo Warp models with up to 48 degrees of freedom.
 - `wp.printf()` prints nothing in a kernel on Metal.
 - Of MuJoCo Warp's features, these raise an error on Metal: heightfield, SDF, and flex collisions and flex
-  bodies, islands and sleeping, elliptic friction cones with the sparse solver, rendering and ray casts,
-  tactile sensors, free bodies in the implicit integrators and in the gyroscopic term of the discrete one,
-  deterministic mode, and `wp.capture_while()` and `wp.capture_if()` inside a graph.
-- All 2,657 tests of MuJoCo Warp 4.0.1, in 32 modules, ran with Metal as the default device in 20
-  minutes: 1,557 pass, 1,080 failures are on Metal only, and 27 on the CPU as well (a failure is a test, a
-  subtest, or the setup of a class). 1,068 of the 1,080 are the error of a feature that the device lacks,
-  735 of them vectors or matrices of more than 32 components. 12 are results that differ from the CPU, all
-  in the convex collisions: ten tests of a capsule, box, or mesh against a mesh and of a cylinder against a
-  box find one contact where two or four are expected, two meshes that overlap by 0.107 get a distance of
-  0, and one distance is 7e-8 off where 5e-8 is allowed.
+  bodies, islands and sleeping, rendering and ray casts, tactile sensors, free bodies in the implicit
+  integrators and in the gyroscopic term of the discrete one, deterministic mode, and `wp.capture_while()`
+  and `wp.capture_if()` inside a graph.
+- All 2,657 tests of MuJoCo Warp 4.0.1, in 32 modules, ran with Metal as the default device: 1,590 pass,
+  1,047 failures are on Metal only, and 27 on the CPU as well (a failure is a test, a subtest, or the setup
+  of a class). Every one of the 1,047 is the error of a feature that the device lacks, 740 of them vectors
+  or matrices of more than 32 components, and none is a result that differs from the CPU. The run took 16
+  minutes when every kernel had to be compiled for Metal.
+- The wheels of releases `v0.1.0` and `v0.2.0` give results that differ from the CPU in 12 of those tests,
+  all in the convex collisions: ten tests of a capsule, box, or mesh against a mesh and of a cylinder
+  against a box find one contact where two or four are expected, two meshes that overlap by 0.107 get a
+  distance of 0, and one distance is 7e-8 off where 5e-8 is allowed. The wheel of `v0.3.0` and the source
+  of the fork have the fixes.
 - A kernel that does not end stalls the whole machine. `derivative_test` did so on 2026-12-04 until macOS
   restarted the Mac: `wp.array()` wrote host data into the buffer of a freed array that queued kernels
   still read, and a loop of one of them never ended. The wheel of release `v0.1.0` has that defect, and
